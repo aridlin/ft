@@ -19,6 +19,12 @@ The optional [FT Android module](android/README.md) runs a subset of the C++
 widget API using native Android controls. The bill splitter demo shares its
 screen code with the desktop version.
 
+## Java ME preview
+
+[FT-J2ME](j2me/README.md) provides a small Java Canvas for MIDP 2.0 phones.
+The Paperang demo sends a review to a desktop CP1 relay. The reusable
+library has no printer or network dependency.
+
 ## Build a dashboard
 
 The [build monitor](examples/ft_builds.cpp) uses sample data to show trend charts,

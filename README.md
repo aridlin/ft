@@ -13,6 +13,12 @@ syntax as the primary API and routes the same app code to three backends:
 The intended application API is `ft::`. The original backend namespaces are
 still included as escape hatches when a program deliberately wants one backend.
 
+## Android preview
+
+The optional [FT Android module](android/README.md) runs a subset of the C++
+widget API using native Android controls. The bill splitter demo shares its
+screen code with the desktop version.
+
 ## Build a dashboard
 
 The [build monitor](examples/ft_builds.cpp) uses sample data to show trend charts,

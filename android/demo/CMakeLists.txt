@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+project(ft_demo LANGUAGES CXX)
+add_library(ftapp SHARED src/main/demo.cpp)
+target_compile_features(ftapp PRIVATE cxx_std_17)
+target_include_directories(ftapp PRIVATE ../..)
+target_link_options(ftapp PRIVATE "-Wl,-z,max-page-size=16384")

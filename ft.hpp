@@ -18,6 +18,10 @@
 
 #pragma once
 
+#if defined(__ANDROID__)
+#include "android/ft_android.hpp"
+#else
+
 #ifdef FT_IMPLEMENTATION
 #ifndef FTUI_IMPLEMENTATION
 #define FTUI_IMPLEMENTATION
@@ -17623,3 +17627,5 @@ inline void set_window_position(int x,int y){if(detail::render_mode()==Mode::Gui
 inline void* native_window(){return detail::render_mode()==Mode::Gui?ftui::native_window():nullptr;}
 
 } // namespace ft
+
+#endif // __ANDROID__

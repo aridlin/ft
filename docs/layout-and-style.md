@@ -39,6 +39,12 @@ style.accent = ft::color_from_hex("#88c0d0");
 ft::set_style(style);
 ```
 
+The standard native theme emphasizes the opening line of `text()` when it
+fits as a title. Set `style.auto_heading = false` and call `set_style(style)`
+to keep regular text throughout. This leaves rows, modals, explicitly sized
+items, deep themes and custom painters alone. Wrapped text uses the actual
+column width and breaks at word boundaries where possible.
+
 Factories: `default_dark_style`, `catppuccin_mocha_style`, `nord_style`, `gruvbox_dark_style`, `one_dark_style`, and `ghostty_green_style`. `style_from_name()` resolves a name through FTUI. `style_name()` and `current_style_name()` use FTUI's theme identification; direct backend changes may not match the facade's cached `get_style()` value.
 
 `color_from_hex()` accepts `#RRGGBB` or `#RRGGBBAA`. Invalid text asserts in debug builds and returns white in release builds.
@@ -91,7 +97,11 @@ ft::progress_bar(0.6f, progress);
 
 ## Dither surfaces and display resolution
 
-`BackdropEffect::BayerDither` and `WindowTransparency::BayerDither` use a cached fine-grain texture. The default motif size remains 4; `set_dither_size()` controls its distribution scale, not enlarged square bitmap pixels. The texture repeats over at least 256 logical pixels and is generated at device resolution, up to 4×, instead of magnifying a fixed 96-DPI tile. Windows uses the renderer DPI; Cairo uses the target surface's device scale. The cache refreshes when scale, motif size, or relevant colors change. Grain follows rounded panel corners.
+For actual window transparency, use `WindowTransparency::BayerDither`. The
+[graphics guide](graphics.md) covers Bayer and halftone patterns and the
+`background_only` option for keeping controls readable.
+
+`BackdropEffect::BayerDither` uses a cached fine-grain texture on popups. The default motif size remains 4; `set_dither_size()` controls its distribution scale, not enlarged square bitmap pixels. The texture repeats over at least 256 logical pixels and is generated at device resolution, up to 4×, instead of magnifying a fixed 96-DPI tile. Windows uses the renderer DPI; Cairo uses the target surface's device scale. The cache refreshes when scale, motif size, or relevant colors change. Grain follows rounded panel corners.
 
 ![FT dither surface with controls at 100 percent scale](screenshots/ftui/dither-polished.png)
 

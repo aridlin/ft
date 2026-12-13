@@ -18,9 +18,9 @@ Create `ft::Config cfg;`, change fields, and pass it to `create_window`. `config
 | `icon` | `void*` | `nullptr` | Native icon pointer; HICON on Windows, ignored on Linux. |
 | `enable_effects` | `bool` | `true` | Local widget animation/effects switch. |
 | `backdrop_effect` | `BackdropEffect` | `BackdropEffect::Blur` | Local backdrop selection; blur is Windows-specific. |
-| `dither_size` | `int` | `4` | Dither motif size. |
+| `dither_size` | `int` | `4` | Window motif in pixels (4–32, rounded to multiples of 4 for Bayer). |
 | `window_transparency` | `WindowTransparency` | `WindowTransparency::Opaque` | Native transparency mode; compositor/platform dependent. |
-| `window_opacity` | `float` | `0.92f` | Native opacity for applicable transparency modes. |
+| `window_opacity` | `float` | `0.92f` | Native opacity or dither coverage from 0.2 to 1.0. |
 
 ## Terminal
 

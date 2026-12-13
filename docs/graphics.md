@@ -17,7 +17,7 @@ Linux uses GLX automatically when OpenGL development headers, `libGL.so.1`,
 a compatible 32-bit alpha visual and a shader-capable context are available.
 GL functions load at runtime, so existing build commands do not need `-lGL`.
 On glibc older than 2.34, add `-ldl`. `FTUI_DISABLE_GPU_DITHER` excludes GL entirely;
-`FTUI_GPU=0` selects the legacy backend at runtime. Query `ft::graphics_info()`;
+`FTUI_GPU=0` selects Cairo at runtime. Query `ft::graphics_info()`;
 `gpu_dither` identifies the shader path, while `renderer` distinguishes actual
 hardware from a software implementation such as llvmpipe.
 
@@ -72,34 +72,46 @@ rows; `preview_rows` adds dimmed, non-clickable rows below them. Disable
 Images loaded through `ft::load_image()` can be supplied as `ResultRow::icon`.
 TUI and web use a basic listbox fallback, without the GUI layout/preview effect.
 
-## Shader transparency
+## Window dithering
 
-On the Linux shader backend, `WindowTransparency::BayerDither` masks the **finished
-interface**, preserving its colors, using a fragment shader. This is real alpha
-coverage, not decorative colored noise on an opaque rectangle. Cairo still draws
-the interface, and a BGRA texture upload occurs on each requested frame. Only the
-coverage/composition step is on the GPU; this is not a GPU rewrite of every widget.
-The texture's storage is reused until resize, with no CPU-generated dither tile
-and no GPU readback in the production path. The UI event loop still sleeps when
-idle. FT owns frame pacing and disables an extra GLX swap wait when supported.
+The graphics demo starts with a halftone background. Switch between Opaque,
+Bayer and Halftone, change coverage and motif size, or uncheck **Background only**
+to see the mask affect text and controls too. In other native apps, enter
+`:dither`, `:op80` and `:ds8` one at a time. Use `:opaque` to turn it off.
+
+After creating a native window, select the transparency mode and pattern separately.
 
 ```cpp
+ft::set_window_transparency(ft::WindowTransparency::BayerDither);
 ft::DitherStyle dots;
 dots.pattern = ft::DitherPattern::Halftone; // or Bayer
-// Coverage multipliers from top to bottom, and optional caller-driven reveal.
-dots.top = 1; dots.bottom = .15f; dots.reveal = 1;
+dots.background_only = true; // Leave widgets intact.
 ft::set_dither_style(dots);
 ft::set_dither_size(8);
 ft::set_window_opacity(.8f);
 ```
 
-Defaults use full reveal immediately. Style/coverage changes update uniforms;
-no texture regeneration or animation delay is involved. First context creation
-and shader compilation still have driver-dependent startup cost. Frame latency
-also depends on the desktop compositor, refresh rate and UI drawing workload.
-The legacy Cairo fallback and Windows main-window backend retain their previous
-decorative dither behavior. `BackdropEffect::BayerDither` remains the separate
-cached decorative popup treatment; it is not the new full-interface shader.
+By default the mask covers the finished window. Retained pixels keep their
+colors and alpha. The others become transparent. Primary window opacity ranges
+from 0.2 to 1.0. A fully covered window has no holes. `top` and `bottom` multiply
+coverage along a vertical gradient. `reveal` sets the visible fraction from the
+top. All three default to 1. Set them in `dots` before calling `set_dither_style`.
+
+Halftone fills pixels from the center of each 4–32 pixel cell outward. Bayer
+uses a 4×4 matrix with 16 steps, so the motif rounds to a multiple of four.
+For example, 80% coverage retains 13 of 16 Bayer positions. The threshold
+table is cached until the pattern or effective motif size changes.
+
+On Linux, Cairo draws the UI. GLX uploads the frame and applies the mask in a
+fragment shader without reading back pixels. With GLX off, Cairo applies the
+same thresholds in an ARGB buffer. Both need an alpha visual and a compositor
+for desktop transparency. Without a 32-bit visual, FT requests uniform window
+opacity. Windows primary windows use a cached Direct2D mask and a layered
+window color key. Avoid exact RGB `#01fe02` in dither mode on Windows, since
+it becomes transparent. Clicks can pass through keyed pixels.
+
+`BackdropEffect::BayerDither` adds decorative grain to popups independently of
+window transparency.
 
 ## Independent desktop HUDs
 
@@ -136,10 +148,10 @@ simple pointer/button/navigation handling, not IME text entry.
 `status_pill()` and `waveform()` provide common recording/caption visuals.
 `hide()`, `close()` and `visible()` control lifecycle; destruction closes the
 window. Every overlay has its own transparency settings and graphics status.
-`set_transparency()` changes coverage without rebuilding the window. Linux shader
-overlays support both mask patterns, gradient and reveal. Windows overlays use
-`UpdateLayeredWindow` with true per-pixel alpha and Direct2D/DirectWrite drawing;
-GPU dither there is **not implemented**, and requesting it returns `false`.
+`set_transparency()` changes coverage without rebuilding the window. Linux GLX,
+Linux Cairo and Windows overlays support both patterns, gradient and reveal.
+An overlay supplies its own drawing, so the mask always covers the entire
+overlay. Windows uses per-pixel alpha through `UpdateLayeredWindow`.
 
 Primary windows also expose `set_window_options()`, `set_window_position()`,
 `set_window_visible()` and `native_window()`. All graphics/window APIs run on the
@@ -151,7 +163,7 @@ are explicitly local desktop objects and must not be created for remote web user
 ## Validation
 
 `tests/graphics.cpp` covers primitive drawing/clipping, Unicode layout fixtures,
-result activation/disabled rows/previews, real shader alpha, no CPU tile creation,
+result activation/disabled rows/previews, shader alpha, texture reuse,
 independent overlays, repeated cleanup and parent/child renderer restoration.
 Run from the repository root:
 
@@ -164,5 +176,14 @@ xvfb-run -a ./build/test-graphics --gpu # GLX integration (usually software GL)
 FTUI_GPU=0 xvfb-run -a ./build/test-graphics --cpu
 ```
 
-Only the test reads GPU pixels, before swap, to verify coverage. A front-buffer
-read after swap is not portable across the tested GLX drivers.
+`tests/window_dither.cpp` also samples the presented X11 window and overlay.
+It checks both patterns, background isolation, gradient, reveal and switching
+back to opaque. Run with a 32-bit alpha visual.
+
+```sh
+c++ tests/window_dither.cpp -o build/window_dither -std=c++17 \
+  $(pkg-config --cflags --libs cairo x11) -pthread
+./build/window_dither
+xvfb-run -a ./build/window_dither --gpu
+FTUI_GPU=0 xvfb-run -a ./build/window_dither --cpu
+```

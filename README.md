@@ -33,10 +33,10 @@ the [API reference](docs/api.md) for signatures.
 
 FT now includes custom canvases, rich result rows with dimmed preview rows,
 independent transparent recording/caption HUDs, click-through/non-activating
-window controls and monitor anchors. Linux optionally uses a runtime-loaded GLX
-fragment shader for real Bayer/halftone transparency over the finished interface,
-including gradient coverage and caller-controlled reveal. Windows overlays use
-native per-pixel alpha; the new shader mask is currently Linux-only.
+window controls and monitor anchors. Bayer and halftone patterns can mask the
+whole window or just its background. Linux supports either GLX or Cairo with a
+compositor. Windows uses a color key on primary windows and per-pixel alpha
+on overlays.
 
 See [graphics API and portability](docs/graphics.md) and the runnable
 [launcher + recording overlay example](examples/ft_graphics.cpp).

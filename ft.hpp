@@ -205,6 +205,7 @@ struct Style {
     std::shared_ptr<const ftui::NativeThemePainter> native_painter;
     std::string deep_theme_name;
     std::string web_css; // application-owned, trusted CSS for the embedded web renderer
+    bool auto_heading=true; // Native: let a short opening text line serve as a title.
 
 };
 
@@ -268,6 +269,7 @@ enum class DitherPattern { Bayer, Halftone };
 struct DitherStyle {
     DitherPattern pattern=DitherPattern::Bayer;
     float top=1,bottom=1,reveal=1; // Coverage gradient and caller-controlled opening reveal.
+    bool background_only=false; // Primary windows only. Draw widgets above the mask.
 };
 void set_dither_style(const DitherStyle& style);
 
@@ -281,9 +283,9 @@ struct Config {
     void*       icon          = nullptr;    // HICON on Windows; ignored on Linux
     bool        enable_effects = true;      // Smooth scrolling and widget animations
     BackdropEffect backdrop_effect = BackdropEffect::Blur; // Blur is Windows-only; dither is cross-platform
-    int         dither_size   = 4;          // Soft dither motif size in pixels
+    int         dither_size   = 4;          // Dither motif size in pixels
     WindowTransparency window_transparency = WindowTransparency::Opaque;
-    float       window_opacity = 0.92f;     // Plain/Blur whole-window opacity
+    float       window_opacity = 0.92f;     // Opacity or ordered dither coverage
 };
 
 bool create_window(const Config& cfg = {});
@@ -922,6 +924,7 @@ struct RowContext {
 };
 
 struct UIContext {
+    bool first_item = true;
     int  hot_id = 0, active_id = 0, focused_input_id = 0, focused_widget_id = 0, frame_index = 0;
     Rect content_region = {};
     float cursor_x = 0, cursor_y = 0;
@@ -1540,7 +1543,20 @@ static void update_motion_slot(MotionSlot& slot, bool hover_on, bool active_on, 
 }
 
 static Canvas theme_canvas();
+#ifdef _WIN32
+static Rect apply_draw_rect(Rect r);
+#else
+static Rect apply_draw_rect(Rect r) { return r; }
+#endif
 
+static bool standard_controls() {
+    return g_style.deep_theme==DeepTheme::Standard && !g_style.native_painter;
+}
+static TextStyle ui_font(float scale,bool bold=false,Align align=Align::Start) {
+    TextStyle font{g_style.font_size*scale,bold,align};
+    font.family=g_style.font_family.empty()?nullptr:g_style.font_family.c_str();
+    return font;
+}
 static bool paper_ink() { return g_style.deep_theme == DeepTheme::PaperInk; }
 
 static float ink_noise(int x, int y) {
@@ -1606,6 +1622,14 @@ static void draw_widget_chrome(Rect r, float rounding, Color fill, Color border,
             fill_rect(seam,maybe_disabled(resolve_color(ColorRole::Background)));
             ink_hatch(seam,maybe_disabled(resolve_color(ColorRole::InputFocus)));
         }
+        return;
+    }
+    if (standard_controls()) {
+        // Keep semantic fills intact. Focus gets a crisp outline even with effects off.
+        Color rim=lerp_color(border,resolve_color(ColorRole::InputFocus),clamp01(focus_p+.25f*hover_p));
+        rim.a=border.a;
+        fill_round_rect(r,rounding,fill);
+        stroke_round_rect(r,rounding,g_style.border_width+focus_p,rim);
         return;
     }
     if (!effects_enabled()) {
@@ -1678,7 +1702,10 @@ static void compute_wrapped_ranges(const char* text, float max_width, bool word_
                 int next = utf8_advance(text, pos);
                 float w = measure_text_at(text + seg_start, next - seg_start);
                 if (wrap_space(text[pos])) last_break = pos;
-                if (w > max_width && best_end > seg_start) break;
+                if (w > max_width && best_end > seg_start) {
+                    if (last_break>seg_start) best_end=last_break;
+                    break;
+                }
                 if (w > max_width) {
                     best_end = last_break >= seg_start ? last_break : pos;
                     break;
@@ -1955,7 +1982,9 @@ static void draw_widget_label(const char* vis, Rect outer, bool emphasized = fal
     if (!vis || !vis[0]) return;
     float label_h = widget_label_height(vis);
     Rect lr = {outer.x, outer.y, outer.w, label_h};
-    draw_text_utf8(vis, lr, maybe_disabled(lerp_color(resolve_color(ColorRole::TextDim), resolve_color(ColorRole::Text), emphasized ? 0.22f : 0.0f)));
+    Color ink=maybe_disabled(lerp_color(resolve_color(ColorRole::TextDim),resolve_color(ColorRole::Text),emphasized?.22f:0.f));
+    if (standard_controls()) theme_canvas().text(vis,apply_draw_rect(lr),ink,ui_font(.875f,true));
+    else draw_text_utf8(vis,lr,ink);
 }
 
 static Rect rect_intersection(Rect a, Rect b) {
@@ -2103,6 +2132,7 @@ static bool filter_ascii_input_char(char c, InputFlags flags, char& out) {
 }
 
 static Rect next_rect(float height) {
+    g_ctx.first_item=false;
     float region_x = g_ctx.cursor_x;
     float region_y = g_ctx.cursor_y;
     float region_w = g_ctx.content_region.w;
@@ -2704,6 +2734,66 @@ static Color toast_accent(ToastType type) {
     return resolve_color(ColorRole::Accent);
 }
 
+// A rank describes when a pixel becomes visible. Use the same thresholds
+// for GL, Cairo and layered windows. Opacity changes never rebuild the ranks.
+static float coverage_unit(float v) { return std::isfinite(v)?clamp01(v):1.f; }
+struct DitherRanks {
+    int side=0;
+    DitherPattern pattern=DitherPattern::Bayer;
+    std::vector<uint16_t> values;
+
+    bool update(int cell,DitherPattern requested) {
+        cell=std::clamp(cell,4,32);
+        const int n=requested==DitherPattern::Bayer ? 4*((cell+2)/4) : cell;
+        if (side==n && pattern==requested) return false;
+        side=n;
+        pattern=requested;
+        values.resize(n*n);
+        static constexpr int bayer[16]={0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5};
+        if (pattern==DitherPattern::Bayer) {
+            for (int y=0;y<n;++y) for (int x=0;x<n;++x)
+                values[y*n+x]=uint16_t(4096*bayer[(y*4/n)*4+x*4/n]+2048);
+        } else {
+            // Ranking by radius fills an exact number of pixels, including
+            // corners. Break equal-radius ties spatially rather than by row.
+            std::vector<int> order(n*n);
+            for (int i=0;i<n*n;++i) order[i]=i;
+            auto key=[n](int i) {
+                int x=i%n,y=i/n,dx=2*x+1-n,dy=2*y+1-n;
+                return (dx*dx+dy*dy)*16+bayer[(y%4)*4+x%4];
+            };
+            std::stable_sort(order.begin(),order.end(),[&](int a,int b){return key(a)<key(b);});
+            for (int i=0;i<n*n;++i) values[order[i]]=uint16_t((2*i+1)*32768/(n*n));
+        }
+        return true;
+    }
+
+    // The row mask repeats horizontally, even for gradients and reveals.
+    template<class Row>
+    void rows(int height,float opacity,const DitherStyle& style,Row emit) const {
+        float top=coverage_unit(style.top),bottom=coverage_unit(style.bottom);
+        float reveal=coverage_unit(style.reveal)*height;
+        opacity=coverage_unit(opacity);
+        for (int y=0;y<height;++y) {
+            float amount=opacity*(top+(bottom-top)*((y+.5f)/height));
+            int threshold=y+.5f<=reveal ? int(amount*65535.f+.5f) : 0;
+            const auto* ranks=values.data()+(y%side)*side;
+            unsigned char mask[32];
+            for (int x=0;x<side;++x) mask[x]=ranks[x]<=threshold?255:0;
+            emit(y,mask);
+        }
+    }
+
+    void apply(void* pixels,int width,int height,int stride,float opacity,int cell,const DitherStyle& style) {
+        update(cell,style.pattern);
+        rows(height,opacity,style,[&](int y,const unsigned char* mask){
+            auto* dst=reinterpret_cast<uint32_t*>(static_cast<unsigned char*>(pixels)+y*stride);
+            for (int x=0;x<width;x+=side)
+                for (int i=0;i<std::min(side,width-x);++i) if (!mask[i]) dst[x+i]=0;
+        });
+    }
+};
+
 static unsigned soft_dither_hash(unsigned x, unsigned y) {
     unsigned h = x * 0x8da6b343u ^ y * 0xd8163841u ^ 0x9e3779b9u;
     h ^= h >> 16;
@@ -2856,20 +2946,31 @@ void set_quit_on_ctrl_q(bool e) { internal::g_shortcuts_enabled = e; }
 void set_fps_limit(int fps) { internal::g_frame_limit_fps = fps; }
 int  get_fps_limit() { return internal::g_frame_limit_fps; }
 void set_backdrop_effect(BackdropEffect effect) { internal::g_backdrop_effect = effect; internal::g_redraw_requested = true; internal::wake_event_loop(); }
-void set_dither_style(const DitherStyle& style) { internal::g_dither_style=style; request_redraw(); }
+void set_dither_style(const DitherStyle& style) {
+    auto& old=internal::g_dither_style;
+    if(old.pattern==style.pattern && old.top==style.top && old.bottom==style.bottom && old.reveal==style.reveal
+       && old.background_only==style.background_only)return;
+    old=style;
+    request_redraw();
+}
 void set_dither_size(int px) {
-    internal::g_dither_size = px < 1 ? 1 : (px > 32 ? 32 : px);
+    px=std::clamp(px,1,32);
+    if(internal::g_dither_size==px)return;
+    internal::g_dither_size=px;
     internal::g_redraw_requested = true;
     internal::wake_event_loop();
 }
 void set_window_transparency(WindowTransparency mode) {
+    if(internal::g_window_transparency==mode)return;
     internal::g_window_transparency = mode;
     internal::sync_native_window_transparency();
     internal::g_redraw_requested = true;
     internal::wake_event_loop();
 }
 void set_window_opacity(float opacity) {
-    internal::g_window_opacity = internal::clampf(opacity, 0.20f, 1.0f);
+    float value=internal::clampf(internal::coverage_unit(opacity),0.20f,1.f);
+    if (internal::g_window_opacity==value) return;
+    internal::g_window_opacity=value;
     internal::sync_native_window_transparency();
     internal::g_redraw_requested = true;
     internal::wake_event_loop();
@@ -3037,13 +3138,14 @@ Style gruvbox_dark_style() {
 }
 Style one_dark_style() {
     Style s;
-    s.background = {0.094f,0.106f,0.137f,1}; s.panel = {0.137f,0.157f,0.196f,1};
-    s.text = {0.915f,0.931f,0.957f,1}; s.text_dim = {0.691f,0.733f,0.806f,1};
-    s.border = {0.316f,0.351f,0.414f,1}; s.button = {0.208f,0.231f,0.271f,1};
-    s.button_hover = {0.208f,0.231f,0.271f,1}; s.button_active = {0.247f,0.278f,0.329f,1};
-    s.input_bg = {0.112f,0.126f,0.158f,1}; s.input_focus = {0.380f,0.686f,0.937f,1};
-    s.accent = s.input_focus; s.warning = {0.878f,0.423f,0.458f,1}; s.success = {0.596f,0.757f,0.420f,1};
-    s.window_padding=20; s.item_spacing=10; s.item_height=36; s.rounding=6; s.border_width=1; s.font_size=16;
+    constexpr auto rgb=theme_detail::signal_color<Color>;
+    s.background=rgb(0x12161f); s.panel=rgb(0x1c2330);
+    s.text=rgb(0xf1f5fc); s.text_dim=rgb(0xacb9ce);
+    s.border=rgb(0x3c495e); s.button=rgb(0x283346);
+    s.button_hover=rgb(0x33455f); s.button_active=rgb(0x3b5273);
+    s.input_bg=rgb(0x151b26); s.accent=s.input_focus=rgb(0x80baff);
+    s.warning=rgb(0xff957c); s.success=rgb(0x68dfb1);
+    s.window_padding=20; s.item_spacing=10; s.item_height=36; s.rounding=8; s.border_width=1; s.font_size=16;
     return s;
 }
 Style ghostty_green_style() {
@@ -3193,6 +3295,11 @@ struct PlatformState {
     BuiltinIcon icon_variant = BuiltinIcon::Symbol;
 };
 struct RendererState {
+    DitherRanks ranks;
+    ID2D1BitmapBrush* holes=nullptr;
+    UINT mask_height=0;
+    float mask_opacity=0;
+    DitherStyle mask_style;
     ID2D1Factory*           d2d_factory      = nullptr;
     ID2D1HwndRenderTarget*  target           = nullptr;
     ID2D1SolidColorBrush*   brush            = nullptr;
@@ -3700,6 +3807,38 @@ static void sync_native_window_chrome() {
     FreeLibrary(dwm);
 }
 
+// HWND render targets do not expose per-pixel alpha. Paint only the holes
+// with the layered window's reserved color key.
+static constexpr COLORREF dither_key=RGB(1,254,2);
+static void finish_window_dither() {
+    auto& r=g_renderer;
+    if (g_window_transparency!=WindowTransparency::BayerDither || !r.target) return;
+    auto size=r.target->GetPixelSize();
+    if (!size.width || !size.height) return;
+    auto& ranks=r.ranks;
+    bool changed=ranks.update(g_dither_size,g_dither_style.pattern);
+    const auto& style=g_dither_style;
+    if (changed || !r.holes || r.mask_height!=size.height || r.mask_opacity!=g_window_opacity ||
+        r.mask_style.top!=style.top || r.mask_style.bottom!=style.bottom || r.mask_style.reveal!=style.reveal) {
+        if (r.holes) {r.holes->Release();r.holes=nullptr;}
+        std::vector<uint32_t> pixels(size.height*ranks.side);
+        ranks.rows(size.height,g_window_opacity,style,[&](int y,const unsigned char* mask){
+            for(int x=0;x<ranks.side;++x) pixels[y*ranks.side+x]=mask[x]?0:0xff01fe02u;
+        });
+        auto props=D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED));
+        ID2D1Bitmap* bitmap=nullptr;
+        if(FAILED(r.target->CreateBitmap(D2D1::SizeU(ranks.side,size.height),pixels.data(),4*ranks.side,props,&bitmap)))return;
+        auto bp=D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_WRAP,D2D1_EXTEND_MODE_CLAMP,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        HRESULT hr=r.target->CreateBitmapBrush(bitmap,bp,&r.holes);
+        bitmap->Release();
+        if(FAILED(hr))return;
+        r.mask_height=size.height;r.mask_opacity=g_window_opacity;r.mask_style=style;
+    }
+    float dpi_x,dpi_y;r.target->GetDpi(&dpi_x,&dpi_y);
+    r.holes->SetTransform(D2D1::Matrix3x2F::Scale(96.f/dpi_x,96.f/dpi_y));
+    r.target->FillRectangle(D2D1::RectF(0,0,size.width*96.f/dpi_x,size.height*96.f/dpi_y),r.holes);
+}
+
 static void sync_native_window_transparency() {
     if (!g_platform.hwnd) return;
 
@@ -3729,7 +3868,9 @@ static void sync_native_window_transparency() {
     if (alpha_mode) {
         SetWindowLongPtrW(g_platform.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
         BYTE alpha = (BYTE)(clampf(g_window_opacity, 0.20f, 1.0f) * 255.0f + 0.5f);
-        SetLayeredWindowAttributes(g_platform.hwnd, 0, alpha, LWA_ALPHA);
+        if (g_window_transparency==WindowTransparency::BayerDither)
+            SetLayeredWindowAttributes(g_platform.hwnd,dither_key,255,LWA_COLORKEY|LWA_ALPHA);
+        else SetLayeredWindowAttributes(g_platform.hwnd,0,alpha,LWA_ALPHA);
     } else if (ex & WS_EX_LAYERED) {
         SetLayeredWindowAttributes(g_platform.hwnd, 0, 255, LWA_ALPHA);
         SetWindowLongPtrW(g_platform.hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
@@ -3737,6 +3878,7 @@ static void sync_native_window_transparency() {
 }
 
 static void release_render_target() {
+    if(g_renderer.holes){g_renderer.holes->Release();g_renderer.holes=nullptr;}
     release_dither_cache();
     if (g_renderer.rendering_params){g_renderer.rendering_params->Release();g_renderer.rendering_params=nullptr;}
     if (g_renderer.brush){g_renderer.brush->Release();g_renderer.brush=nullptr;}
@@ -3982,6 +4124,7 @@ bool pump() {
 
 void begin() {
     using namespace internal;
+    g_ctx.first_item=true;
     g_ctx.hot_id=0;
     g_frame_content_fx = {};
     g_active_collapse_fx_count = 0;
@@ -4033,9 +4176,7 @@ void begin() {
     if(!g_renderer.target) return;
     g_renderer.target->BeginDraw(); g_drawing=true;
     clear_bg(g_style.background);
-    if (g_window_transparency == WindowTransparency::BayerDither) {
-        draw_dither_backdrop_panel({0.0f, 0.0f, (float)g_platform.width, (float)g_platform.height}, 1.0f);
-    }
+    if(g_dither_style.background_only) finish_window_dither();
     D2D1_RECT_F cr={0,g_ctx.content_region.y,(float)g_platform.width,g_ctx.content_region.y+vh};
     g_renderer.target->PushAxisAlignedClip(cr,D2D1_ANTIALIAS_MODE_ALIASED);
 }
@@ -4125,6 +4266,7 @@ void end() {
     if (g_modal_open_id && !g_modal_drawn) close_modal();
     draw_tooltip_overlay();
     draw_toast_overlay();
+    if(!g_dither_style.background_only) finish_window_dither();
     HRESULT hr=g_renderer.target->EndDraw(); g_drawing=false;
     if(hr==D2DERR_RECREATE_TARGET){release_render_target();create_render_target();}
     bool keep_redrawing = g_redraw_requested || g_debug.show_fps ||
@@ -4443,12 +4585,13 @@ std::string open_file_dialog(const char* title, const FileFilter* filters, int f
 namespace internal {
 
 // Runtime-loaded GLX: existing Cairo/X11 build commands keep working.
-// One small shader evaluates coverage; no dither bitmap is generated or read back.
+// Only the small threshold texture changes when the motif changes.
 #if FTUI_HAS_GLX
 struct GpuPresenter {
     void* library=nullptr; GLXContext context=nullptr; GLXFBConfig config=nullptr;
     XVisualInfo* visual=nullptr; Colormap colormap=0;
-    GLuint program=0, texture=0; int width=0,height=0;
+    GLuint program=0, texture=0, thresholds=0; int width=0,height=0;
+    DitherRanks ranks;
     std::string renderer;
 #define FT_GL_FN(name, result, ...) using name##Fn=result(*)(__VA_ARGS__); name##Fn name=nullptr;
     FT_GL_FN(glXChooseFBConfig,GLXFBConfig*,Display*,int,const int*,int*)
@@ -4470,6 +4613,8 @@ struct GpuPresenter {
     FT_GL_FN(glUseProgram,void,GLuint)
     FT_GL_FN(glGenTextures,void,GLsizei,GLuint*)
     FT_GL_FN(glDeleteTextures,void,GLsizei,const GLuint*)
+    FT_GL_FN(glPixelStorei,void,GLenum,GLint)
+    FT_GL_FN(glActiveTexture,void,GLenum)
     FT_GL_FN(glBindTexture,void,GLenum,GLuint)
     FT_GL_FN(glTexParameteri,void,GLenum,GLenum,GLint)
     FT_GL_FN(glTexImage2D,void,GLenum,GLint,GLint,GLsizei,GLsizei,GLint,GLenum,GLenum,const void*)
@@ -4478,6 +4623,7 @@ struct GpuPresenter {
     FT_GL_FN(glUniform1f,void,GLint,GLfloat)
     FT_GL_FN(glUniform1i,void,GLint,GLint)
     FT_GL_FN(glUniform2f,void,GLint,GLfloat,GLfloat)
+    FT_GL_FN(glUniform4f,void,GLint,GLfloat,GLfloat,GLfloat,GLfloat)
     FT_GL_FN(glViewport,void,GLint,GLint,GLsizei,GLsizei)
     FT_GL_FN(glDisable,void,GLenum)
     FT_GL_FN(glBegin,void,GLenum)
@@ -4514,6 +4660,8 @@ struct GpuPresenter {
         FT_LOAD(glUseProgram)
         FT_LOAD(glGenTextures)
         FT_LOAD(glDeleteTextures)
+        FT_LOAD(glPixelStorei)
+        FT_LOAD(glActiveTexture)
         FT_LOAD(glBindTexture)
         FT_LOAD(glTexParameteri)
         FT_LOAD(glTexImage2D)
@@ -4522,6 +4670,7 @@ struct GpuPresenter {
         FT_LOAD(glUniform1f)
         FT_LOAD(glUniform1i)
         FT_LOAD(glUniform2f)
+        FT_LOAD(glUniform4f)
         FT_LOAD(glViewport)
         FT_LOAD(glDisable)
         FT_LOAD(glBegin)
@@ -4556,13 +4705,10 @@ struct GpuPresenter {
         const char* vs=R"GL(#version 120
 void main(){gl_Position=gl_Vertex;gl_TexCoord[0]=gl_MultiTexCoord0;})GL";
         const char* fs=R"GL(#version 120
-uniform sampler2D ui; uniform float cell,coverage,mode,rounding,pattern,top,bottom,reveal; uniform vec2 size;
-float bayer(vec2 p){
- vec2 a=mod(floor(p),2.0),b=mod(floor(p/2.0),2.0);
- float v=2.0*a.x+3.0*a.y-4.0*a.x*a.y;
- float w=2.0*b.x+3.0*b.y-4.0*b.x*b.y;
- return (4.0*v+w+0.5)/16.0;
-}
+uniform sampler2D ui,thresholds;
+uniform vec4 backdrop;
+uniform float cell,coverage,mode,rounding,top,bottom,reveal;
+uniform vec2 size;
 void main(){
  vec2 uv=gl_TexCoord[0].xy; vec4 c=texture2D(ui,uv);
  float mask=1.0;
@@ -4570,20 +4716,13 @@ void main(){
   // Ordered spatial coverage over the finished UI, stable in window pixels.
   vec2 p=vec2(gl_FragCoord.x,size.y-gl_FragCoord.y);
   float amount=clamp(coverage*mix(top,bottom,p.y/size.y),0.0,1.0);
-  if(pattern<0.5)mask=step(bayer(floor(p/max(cell/4.0,1.0))),amount);
-  else {
-   vec2 f=abs(fract(p/max(cell,1.0))-0.5)*2.0;
-   float radius=sqrt(amount)*1.41421356;
-   mask=1.0-smoothstep(radius-0.5/max(cell,1.0),radius+0.5/max(cell,1.0),length(f));
-   if(amount>=1.0)mask=1.0;if(amount<=0.0)mask=0.0;
-  }
-  if(reveal<1.0)mask*=1.0-smoothstep(reveal*size.y,reveal*size.y+1.0,p.y);
-  if(reveal<=0.0)mask=0.0;
+  mask=step(texture2D(thresholds,p/cell).r,amount)*step(p.y,reveal*size.y);
  } else mask=coverage;
  vec2 q=abs(gl_FragCoord.xy-size*0.5)-(size*0.5-vec2(rounding));
  float edge=length(max(q,vec2(0.0)))+min(max(q.x,q.y),0.0)-rounding;
- mask*=1.0-smoothstep(-0.5,0.5,edge);
- gl_FragColor=c*mask;
+ // A negative alpha disables the separate background layer.
+ vec4 composed=backdrop.a<0.0 ? c*mask : c+(1.0-c.a)*backdrop*mask;
+ gl_FragColor=composed*(1.0-smoothstep(-0.5,0.5,edge));
 })GL";
         GLuint shaders[2]={glCreateShader(GL_VERTEX_SHADER),glCreateShader(GL_FRAGMENT_SHADER)};
         const char* sources[2]={vs,fs}; bool ok=true;
@@ -4593,6 +4732,7 @@ void main(){
         glLinkProgram(program);GLint status=0;glGetProgramiv(program,GL_LINK_STATUS,&status);
         for(auto shader:shaders)glDeleteShader(shader);
         if(!ok||!status)return false;
+        glGenTextures(1,&thresholds);
         glGenTextures(1,&texture);glBindTexture(GL_TEXTURE_2D,texture);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
@@ -4601,7 +4741,8 @@ void main(){
         return true;
     }
     void present(Display* dpy,Window window,cairo_surface_t* surface,int w,int h,
-                 WindowTransparency mode,float opacity,int cell,float rounding,const DitherStyle& style={},bool swap=true) {
+                 WindowTransparency mode,float opacity,int cell,float rounding,const DitherStyle& style={},bool swap=true,
+                 const Color* background=nullptr) {
         glXMakeCurrent(dpy,window,context);cairo_surface_flush(surface);
         glBindTexture(GL_TEXTURE_2D,texture);
         if(width!=w||height!=h){width=w;height=h;
@@ -4609,13 +4750,31 @@ void main(){
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_BGRA,GL_UNSIGNED_BYTE,cairo_image_surface_get_data(surface));
         glViewport(0,0,w,h);glDisable(GL_BLEND);glDisable(GL_DEPTH_TEST);glUseProgram(program);
         auto value=[&](const char* key,float v){glUniform1f(glGetUniformLocation(program,key),v);};
+        Color bg=background ? *background : Color{0,0,0,-1};
+        glUniform4f(glGetUniformLocation(program,"backdrop"),bg.r*bg.a,bg.g*bg.a,bg.b*bg.a,bg.a);
         glUniform1i(glGetUniformLocation(program,"ui"),0);
         glUniform2f(glGetUniformLocation(program,"size"),float(w),float(h));
-        value("cell",float(cell));value("coverage",mode==WindowTransparency::Opaque?1.f:opacity);
+        if (mode==WindowTransparency::BayerDither) {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D,thresholds);
+            if (ranks.update(cell,style.pattern)) {
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
+                // Odd-width rows have no alignment padding.
+                glPixelStorei(GL_UNPACK_ALIGNMENT,2);
+                glTexImage2D(GL_TEXTURE_2D,0,GL_LUMINANCE16,ranks.side,ranks.side,0,
+                             GL_LUMINANCE,GL_UNSIGNED_SHORT,ranks.values.data());
+                glPixelStorei(GL_UNPACK_ALIGNMENT,4);
+            }
+            glActiveTexture(GL_TEXTURE0);
+            glUniform1i(glGetUniformLocation(program,"thresholds"),1);
+        }
+        value("cell",float(std::max(1,ranks.side)));
+        value("coverage",mode==WindowTransparency::Opaque?1.f:coverage_unit(opacity));
         value("mode",mode==WindowTransparency::BayerDither?1.f:0.f);value("rounding",rounding);
-        value("pattern",style.pattern==DitherPattern::Halftone?1.f:0.f);
-        auto unit=[](float v){return std::isfinite(v)?std::max(0.f,std::min(v,1.f)):1.f;};
-        value("top",unit(style.top));value("bottom",unit(style.bottom));value("reveal",unit(style.reveal));
+        value("top",coverage_unit(style.top));value("bottom",coverage_unit(style.bottom));value("reveal",coverage_unit(style.reveal));
         glBegin(GL_TRIANGLE_STRIP);
         glTexCoord2f(0,1);glVertex2f(-1,-1);glTexCoord2f(1,1);glVertex2f(1,-1);
         glTexCoord2f(0,0);glVertex2f(-1,1);glTexCoord2f(1,0);glVertex2f(1,1);glEnd();
@@ -4623,6 +4782,7 @@ void main(){
     }
     void release(Display* dpy,Window window) {
         if(context){if(glXMakeCurrent(dpy,window,context)){
+            if(thresholds)glDeleteTextures(1,&thresholds);
             if(texture)glDeleteTextures(1,&texture);if(program)glDeleteProgram(program);}
             glXMakeCurrent(dpy,None,nullptr);glXDestroyContext(dpy,context);}
         if(visual)XFree(visual);if(colormap)XFreeColormap(dpy,colormap);
@@ -4641,6 +4801,10 @@ struct RendererState {
 #if FTUI_HAS_GLX
     GpuPresenter gpu;
 #endif
+    bool masked_background=false;
+    Visual* argb_visual=nullptr;
+    Colormap argb_colormap=0;
+    DitherRanks ranks;
     cairo_surface_t* xlib_surf = nullptr;
     cairo_surface_t* back_surf = nullptr;
     Pixmap           back_px   = 0;
@@ -4679,12 +4843,14 @@ static Visual* window_visual() {
 #if FTUI_HAS_GLX
     if(g_renderer.gpu.visual)return g_renderer.gpu.visual->visual;
 #endif
+    if(g_renderer.argb_visual)return g_renderer.argb_visual;
     return DefaultVisual(g_platform.display,DefaultScreen(g_platform.display));
 }
 static int window_depth() {
 #if FTUI_HAS_GLX
     if(g_renderer.gpu.visual)return g_renderer.gpu.visual->depth;
 #endif
+    if(g_renderer.argb_visual)return 32;
     return DefaultDepth(g_platform.display,DefaultScreen(g_platform.display));
 }
 static Window create_native_window(Display* dpy,Window root,int x,int y,int w,int h) {
@@ -4698,17 +4864,26 @@ static Window create_native_window(Display* dpy,Window root,int x,int y,int w,in
                              CWColormap|CWBorderPixel|CWBackPixel,&a);
     }
 #endif
+    XVisualInfo visual{};
+    if (XMatchVisualInfo(dpy,DefaultScreen(dpy),32,TrueColor,&visual)) {
+        g_renderer.argb_visual=visual.visual;
+        g_renderer.argb_colormap=XCreateColormap(dpy,root,visual.visual,AllocNone);
+        XSetWindowAttributes a{};
+        a.colormap=g_renderer.argb_colormap;
+        return XCreateWindow(dpy,root,x,y,w,h,0,32,InputOutput,visual.visual,
+                             CWColormap|CWBorderPixel|CWBackPixel,&a);
+    }
     return XCreateSimpleWindow(dpy,root,x,y,w,h,0,BlackPixel(dpy,DefaultScreen(dpy)),BlackPixel(dpy,DefaultScreen(dpy)));
 }
 static void sync_native_window_transparency() {
     if (!g_platform.display || !g_platform.window) return;
     Atom opacity = XInternAtom(g_platform.display, "_NET_WM_WINDOW_OPACITY", False);
     if (g_window_transparency == WindowTransparency::Plain ||
-        g_window_transparency == WindowTransparency::BayerDither) {
+        (g_window_transparency == WindowTransparency::BayerDither && window_depth()!=32)) {
 #if FTUI_HAS_GLX
         if(g_renderer.gpu.program){XDeleteProperty(g_platform.display,g_platform.window,opacity);XFlush(g_platform.display);return;}
 #endif
-        unsigned long value = (unsigned long)(clampf(g_window_opacity, 0.20f, 1.0f) * 4294967295.0f + 0.5f);
+        unsigned long value = (unsigned long)(clampf(g_window_opacity, 0.20f, 1.0f) * 4294967295.0 + 0.5);
         XChangeProperty(g_platform.display, g_platform.window, opacity, XA_CARDINAL, 32,
                         PropModeReplace, (unsigned char*)&value, 1);
     } else {
@@ -4985,11 +5160,8 @@ static bool create_back_buffer(int w, int h) {
     if (g_renderer.cr)       { cairo_destroy(g_renderer.cr);          g_renderer.cr=nullptr; }
     if (g_renderer.back_surf){ cairo_surface_destroy(g_renderer.back_surf); g_renderer.back_surf=nullptr; }
     if (g_renderer.back_px)  { XFreePixmap(dpy,g_renderer.back_px);  g_renderer.back_px=0; }
-    #if FTUI_HAS_GLX
-    if(g_renderer.gpu.program)g_renderer.back_surf=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,w,h);
-    else
-#endif
-    {
+    if(window_depth()==32) g_renderer.back_surf=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,w,h);
+    else {
         g_renderer.back_px=XCreatePixmap(dpy,g_platform.window,w,h,window_depth());
         g_renderer.back_surf=cairo_xlib_surface_create(dpy,g_renderer.back_px,window_visual(),w,h);
     }
@@ -5020,18 +5192,33 @@ static void teardown_cairo() {
     if (g_renderer.back_surf){ cairo_surface_destroy(g_renderer.back_surf); g_renderer.back_surf=nullptr; }
     if (g_renderer.back_px&&g_platform.display){ XFreePixmap(g_platform.display,g_renderer.back_px); g_renderer.back_px=0; }
     if (g_renderer.xlib_surf){ cairo_surface_destroy(g_renderer.xlib_surf); g_renderer.xlib_surf=nullptr; }
+    if (g_renderer.argb_colormap) XFreeColormap(g_platform.display,g_renderer.argb_colormap);
+    g_renderer.argb_colormap=0;
+    g_renderer.argb_visual=nullptr;
+}
+
+static void mask_surface(cairo_surface_t* surface,DitherRanks& ranks,float opacity,int cell,const DitherStyle& style) {
+    cairo_surface_flush(surface);
+    ranks.apply(cairo_image_surface_get_data(surface),cairo_image_surface_get_width(surface),
+                cairo_image_surface_get_height(surface),cairo_image_surface_get_stride(surface),opacity,cell,style);
+    cairo_surface_mark_dirty(surface);
 }
 
 static void swap_buffers() {
 #if FTUI_HAS_GLX
     if(g_renderer.gpu.program){g_renderer.gpu.present(g_platform.display,g_platform.window,
         g_renderer.back_surf,g_platform.width,g_platform.height,g_window_transparency,
-        g_window_opacity,g_dither_size,g_window_transparency==WindowTransparency::Opaque?0:g_style.rounding,g_dither_style);return;}
+        g_window_opacity,g_dither_size,g_window_transparency==WindowTransparency::Opaque?0:g_style.rounding,g_dither_style,
+        true,g_renderer.masked_background?&g_style.background:nullptr);return;}
 #endif
     if (!g_renderer.xlib_surf||!g_renderer.back_surf) return;
+    if (!g_renderer.masked_background && g_window_transparency==WindowTransparency::BayerDither && window_depth()==32)
+        mask_surface(g_renderer.back_surf,g_renderer.ranks,g_window_opacity,g_dither_size,g_dither_style);
     cairo_t* fc=cairo_create(g_renderer.xlib_surf);
+    // Replace old pixels including the holes. OVER would leave stale content.
+    cairo_set_operator(fc,CAIRO_OPERATOR_SOURCE);
     cairo_set_source_surface(fc,g_renderer.back_surf,0,0);
-    cairo_paint(fc); cairo_destroy(fc);
+    cairo_paint(fc); cairo_destroy(fc); cairo_surface_flush(g_renderer.xlib_surf);
     XFlush(g_platform.display);
 }
 
@@ -5303,6 +5490,7 @@ bool pump() {
 
 void begin() {
     using namespace internal;
+    g_ctx.first_item=true;
     g_ctx.hot_id=0;
     g_frame_content_fx = {};
     g_active_collapse_fx_count = 0;
@@ -5354,15 +5542,17 @@ void begin() {
     apply_font();
     // SOURCE avoids accumulating alpha across frames.
     cairo_set_operator(g_renderer.cr,CAIRO_OPERATOR_SOURCE);
-    set_color(g_style.background); cairo_paint(g_renderer.cr);
-    cairo_set_operator(g_renderer.cr,CAIRO_OPERATOR_OVER);
-    bool cpu_dither=true;
+    g_renderer.masked_background=g_dither_style.background_only &&
+        g_window_transparency==WindowTransparency::BayerDither && window_depth()==32;
+    bool separate_layer=false;
 #if FTUI_HAS_GLX
-    cpu_dither=!g_renderer.gpu.program;
+    separate_layer=g_renderer.masked_background && g_renderer.gpu.program;
 #endif
-    if (cpu_dither && g_window_transparency == WindowTransparency::BayerDither) {
-        draw_dither_backdrop_panel({0.0f, 0.0f, (float)g_platform.width, (float)g_platform.height}, 1.0f);
-    }
+    set_color(separate_layer?Color{0,0,0,0}:g_style.background);
+    cairo_paint(g_renderer.cr);
+    if(g_renderer.masked_background && !separate_layer)
+        mask_surface(g_renderer.back_surf,g_renderer.ranks,g_window_opacity,g_dither_size,g_dither_style);
+    cairo_set_operator(g_renderer.cr,CAIRO_OPERATOR_OVER);
     // content clip
     cairo_save(g_renderer.cr);
     cairo_rectangle(g_renderer.cr,0,g_ctx.content_region.y,(float)g_platform.width,vh);
@@ -5732,13 +5922,21 @@ void text(const char* label) {
     WidgetColorScope color_scope;
     char vis[256]; const char* hs;
     split_label(label, vis, sizeof(vis), &hs);
-    float h = g_style.item_height;
-    Rect r = next_rect(h);
+    bool title=g_style.auto_heading && standard_controls() && g_ctx.first_item && !g_ctx.row_ctx.active &&
+               !g_next_layout.active && !g_inside_modal && vis[0] && !std::strchr(vis,'\n');
+    Rect r = next_rect(g_style.item_height);
     CollapseRectFx cfx = collapse_rect_fx(r);
     r = cfx.rect;
     if (cfx.clip_active) push_clip(cfx.clip);
     if (g_debug.show_layout_rects) stroke_round_rect(r, 0, 1, {1,0,0,0.4f});
-    draw_text_utf8(vis, r, maybe_disabled(resolve_color(ColorRole::Text)));
+    Color ink=maybe_disabled(resolve_color(ColorRole::Text));
+    if (title && g_side_drawer.active) {
+        float inset=std::max(0.f,g_side_drawer.launcher_rect.x+g_side_drawer.launcher_rect.w+12-r.x);
+        r.x+=inset;r.w=std::max(0.f,r.w-inset);
+    }
+    if (title && theme_canvas().text_width(vis,ui_font(1.5f,true))<=r.w)
+        theme_canvas().text(vis,apply_draw_rect(r),ink,ui_font(1.5f,true));
+    else draw_text_utf8(vis,r,ink);
     if (cfx.clip_active) pop_clip();
     mark_last_item(0, r, rect_contains(r, g_input.mouse_x, g_input.mouse_y), false);
 }
@@ -5747,13 +5945,19 @@ void text_wrapped(const char* text) {
     if (!g_drawing) return;
     WidgetColorScope color_scope;
     std::vector<TextRange> lines;
-    compute_wrapped_ranges(text ? text : "", g_ctx.content_region.w, true, lines);
+    Rect r = next_rect(0);
+    compute_wrapped_ranges(text ? text : "", r.w, true, lines);
     float lh = text_line_height();
-    Rect r = next_rect((float)lines.size() * lh);
+    r.h = lines.size() * lh;
+    auto& row = g_ctx.row_ctx;
+    if (row.active) row.row_height = std::max(row.row_height, r.h);
+    else g_ctx.cursor_y += r.h;
     CollapseRectFx cfx = collapse_rect_fx(r);
     r = cfx.rect;
     if (cfx.clip_active) push_clip(cfx.clip);
-    Color text_col = maybe_disabled(resolve_color(ColorRole::Text));
+    Color text_col=resolve_color(ColorRole::Text);
+    if (standard_controls()) text_col=lerp_color(text_col,resolve_color(ColorRole::TextDim),.78f);
+    text_col=maybe_disabled(text_col);
     float y = r.y;
     for (size_t i = 0; i < lines.size(); ++i) {
         std::string line((text ? text : "") + lines[i].start, (text ? text : "") + lines[i].end);
@@ -5768,7 +5972,7 @@ void text_wrapped(const char* text) {
 void separator() {
     if (!g_drawing) return;
     WidgetColorScope color_scope;
-    float h = g_style.item_spacing * 2 + 1;
+    float h = (standard_controls()?1.f:2.f)*g_style.item_spacing + 1;
     Rect r = next_rect(h);
     CollapseRectFx cfx = collapse_rect_fx(r);
     r = cfx.rect;
@@ -5830,6 +6034,11 @@ static bool button_impl(const char* label, const Color* tint_override, const Col
     bg = lerp_color(bg, focus, 0.06f + motion.hover * 0.05f + motion.active * 0.14f);
     bg = lerp_color(bg, button_active, motion.active * 0.35f);
     Color border = lerp_color(border_base, focus, 0.12f + motion.hover * 0.14f + motion.active * 0.22f);
+    if (standard_controls()) {
+        bg=lerp_color(button,button_hover,motion.hover);
+        bg=lerp_color(bg,button_active,motion.active);
+        border=tint_override || tint_role ? bg : border_base;
+    }
     if (paper_ink()) {
         const bool hot=enabled && (hov || g_ctx.active_id==id);
         bg = (tint_override || tint_role) ? tint : (hot ? resolve_color(ColorRole::ButtonHover) : resolve_color(ColorRole::Button));
@@ -5846,7 +6055,8 @@ static bool button_impl(const char* label, const Color* tint_override, const Col
     }
     if (g_style.native_painter && g_style.native_painter->button_text)
         label_color=g_style.native_painter->button_text(bg,label_color);
-    draw_text_utf8_centered(vis,text_r,maybe_disabled(label_color));
+    if (standard_controls()) theme_canvas().text(vis,apply_draw_rect(text_r),maybe_disabled(label_color),ui_font(.92f,true,Align::Center));
+    else draw_text_utf8_centered(vis,text_r,maybe_disabled(label_color));
     if (cfx.clip_active) pop_clip();
 
     mark_last_item(id, r, raw_hov, focused);
@@ -5994,7 +6204,7 @@ bool side_menu_drawer(const char* label, const char* const* items, int count, in
     bool changed = false;
     int launcher_id = id ^ 0x5151;
     float btn = fmaxf(38.0f, fminf(44.0f, g_style.item_height + 4.0f));
-    drawer.launcher_rect = {12.0f, 12.0f, btn, btn};
+    drawer.launcher_rect = {g_style.window_padding,g_style.window_padding+(g_style.item_height-btn)*.5f,btn,btn};
     bool launcher_hov = rect_contains(drawer.launcher_rect, g_input.mouse_x, g_input.mouse_y);
     if (launcher_hov && g_input.mouse_pressed) {
         g_ctx.active_id = launcher_id;
@@ -6759,7 +6969,7 @@ bool checkbox(const char* label, bool* value) {
         g_ctx.active_id = 0;
     }
 
-    float box_sz = g_style.item_height - 10.0f;
+    float box_sz = standard_controls()?std::min(20.f,g_style.item_height-4):g_style.item_height-10.f;
     Rect box = {r.x, r.y + (r.h - box_sz) * 0.5f, box_sz, box_sz};
     MotionSlot& motion = motion_slot_for(id);
     update_motion_slot(motion, hov, enabled && g_ctx.active_id == id, focused || *value);
@@ -6775,18 +6985,31 @@ bool checkbox(const char* label, bool* value) {
     bg = lerp_color(bg, focus, *value ? 0.14f : 0.04f);
     Color border = lerp_color(border_base, focus, focused ? 0.85f : (*value ? 0.35f : 0.0f));
     if (cfx.clip_active) push_clip(cfx.clip);
-    draw_widget_chrome(box, fmaxf(2.0f, g_style.rounding * 0.35f),
-                       maybe_disabled(bg), maybe_disabled(border),
-                       motion.hover, motion.active, focused ? 1.0f : 0.0f);
+    if (standard_controls()) {
+        Color accent=resolve_color(ColorRole::Accent);
+        Color outline=lerp_color(border_base,text_dim,.4f+motion.hover*.45f);
+        fill_round_rect(box,5,maybe_disabled(*value?accent:bg));
+        if (!*value) stroke_round_rect(box,5,1.5f,maybe_disabled(outline));
+        if (focused) stroke_round_rect({box.x-3,box.y-3,box.w+6,box.h+6},7,1.5f,maybe_disabled(focus));
+        if (*value) {
+            Color check=maybe_disabled(theme_detail::luminance(accent)>.179f?Color{.04f,.07f,.12f,1}:Color{1,1,1,1});
+            float u=box.w/20.f;
+            draw_line(box.x+4*u,box.y+10*u,box.x+8.5f*u,box.y+14.5f*u,2.4f*u,check);
+            draw_line(box.x+7.5f*u,box.y+14.5f*u,box.x+16*u,box.y+5.5f*u,2.4f*u,check);
+        }
+    } else {
+        draw_widget_chrome(box, fmaxf(2.0f, g_style.rounding * 0.35f),
+                           maybe_disabled(bg), maybe_disabled(border),
+                           motion.hover, motion.active, focused ? 1.0f : 0.0f);
 
-    if (*value) {
-        float inset = 5.0f;
-        Rect mark = {box.x + inset, box.y + inset, box.w - inset * 2.0f, box.h - inset * 2.0f};
-        Color mark_fill = focus;
-        mark_fill.a = 0.82f;
-        fill_rect(mark, maybe_disabled(mark_fill));
+        if (*value) {
+            float inset = 5.0f;
+            Rect mark = {box.x + inset, box.y + inset, box.w - inset * 2.0f, box.h - inset * 2.0f};
+            Color mark_fill = focus;
+            mark_fill.a = 0.82f;
+            fill_rect(mark, maybe_disabled(mark_fill));
+        }
     }
-
     Rect lbl_r = {box.x + box_sz + 8.0f, r.y, r.w - box_sz - 8.0f, r.h};
     draw_text_utf8(vis, lbl_r, maybe_disabled(lerp_color(text_dim, text, 0.52f + motion.hover * 0.42f)));
     if (cfx.clip_active) pop_clip();
@@ -6809,8 +7032,9 @@ bool slider_float(const char* label, float* value, float min_v, float max_v) {
     CollapseRectFx cfx = collapse_rect_fx(target_outer);
     Rect outer = cfx.rect;
     Rect r = labeled_body_rect(vis, outer);
-    float value_w = 80.0f;
-    Rect track_r = {r.x, r.y + r.h * 0.5f - 3.0f, r.w - value_w, 6.0f};
+    float value_w = std::min(80.f,r.w*.45f);
+    float inset=standard_controls()?8.f:0.f;
+    Rect track_r = {r.x+inset, r.y+r.h*.5f-3, std::max(1.f,r.w-value_w-2*inset),6};
     bool raw_hov = rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
@@ -6870,17 +7094,24 @@ bool slider_float(const char* label, float* value, float min_v, float max_v) {
     Rect fill_r = {track_r.x, track_r.y, track_r.w * t, track_r.h};
     if (fill_r.w > 0.0f) fill_round_rect(fill_r, 3.0f, maybe_disabled(with_alpha(focus, 0.78f + motion.active * 0.18f)));
 
-    float knob_sz = 14.0f;
+    float knob_sz = standard_controls()?16.f:14.f;
     Rect knob = {track_r.x + track_r.w * t - knob_sz * 0.5f, r.y + r.h * 0.5f - knob_sz * 0.5f, knob_sz, knob_sz};
     Color knob_col = lerp_color(button, button_hover, motion.hover);
     knob_col = lerp_color(knob_col, button_active, motion.active);
-    draw_widget_chrome(knob, knob_sz * 0.5f, maybe_disabled(knob_col), maybe_disabled(focus),
+    if (standard_controls()) {
+        fill_round_rect(knob,8,maybe_disabled(text));
+        stroke_round_rect(knob,8,focused?3:2,maybe_disabled(focus));
+    } else draw_widget_chrome(knob, knob_sz * 0.5f, maybe_disabled(knob_col), maybe_disabled(focus),
                        motion.hover, motion.active, focused ? 1.0f : 0.0f);
 
     char val_str[48];
     snprintf(val_str, sizeof(val_str), "%.2f", *value);
     Rect val_r = {r.x + r.w - value_w + 8.0f, r.y, value_w - 8.0f, r.h};
-    draw_text_utf8(val_str, val_r, maybe_disabled(lerp_color(text_dim, text, motion.hover * 0.30f + (focused ? 0.35f : 0.0f))));
+    if (standard_controls()) {
+        val_r.y+=4; val_r.h-=8;
+        fill_round_rect(val_r,6,maybe_disabled(button));
+        theme_canvas().text(val_str,apply_draw_rect(val_r),maybe_disabled(text),ui_font(.85f,true,Align::Center));
+    } else draw_text_utf8(val_str,val_r,maybe_disabled(text_dim));
     draw_widget_label(vis, outer, focused);
     if (cfx.clip_active) pop_clip();
 
@@ -7203,6 +7434,12 @@ bool tabs(const char* const* labels, int count, int* selected) {
         bg = lerp_color(bg, panel, focused ? 0.18f : 0.0f);
         bg = lerp_color(bg, button_active, sel ? 0.22f : motion.active * 0.75f);
         Color border_col = lerp_color(border, focus, (focused ? 0.55f : 0.0f) + (sel ? 0.18f : 0.0f));
+        if (standard_controls()) {
+            if (sel||hov||focused) fill_round_rect({tr.x+2,tr.y,tr.w-4,tr.h-2},g_style.rounding,maybe_disabled(sel?panel:bg));
+            if (focused) stroke_round_rect({tr.x+2,tr.y,tr.w-4,tr.h-2},g_style.rounding,1,maybe_disabled(focus));
+            theme_canvas().text(vis,apply_draw_rect(tr),maybe_disabled(sel?focus:hov?text:text_dim),ui_font(.94f,sel,Align::Center));
+            continue;
+        }
         draw_widget_chrome(tr, g_style.rounding, maybe_disabled(bg), maybe_disabled(border_col), motion.hover, motion.active, focused ? 1.0f : 0.0f);
         draw_text_utf8_centered(vis, tr, maybe_disabled(lerp_color(text_dim, text, clamp01((sel ? 0.55f : 0.0f) + motion.hover * 0.35f + (focused ? 0.35f : 0.0f)))));
     }
@@ -7897,14 +8134,18 @@ bool radio_group(const char* label, const char* const* items, int count, int* se
         Color border_col = lerp_color(border, focus, (sel ? 0.28f : 0.0f) + (focused ? 0.55f : 0.0f));
         draw_widget_chrome(ir, g_style.rounding, maybe_disabled(bg), maybe_disabled(border_col), motion.hover, motion.active, focused ? 1.0f : 0.0f);
 
-        float box_sz = 12.0f;
+        float box_sz = standard_controls()?16.f:12.f;
         Rect box = {ir.x + 10.0f, ir.y + (ir.h - box_sz) * 0.5f, box_sz, box_sz};
-        stroke_round_rect(box, 3.0f, 1.0f, maybe_disabled(sel ? focus : border));
-        if (sel) {
-            Rect inner = {box.x + 3.0f, box.y + 3.0f, box.w - 6.0f, box.h - 6.0f};
-            fill_rect(inner, maybe_disabled(focus));
+        if (standard_controls()) {
+            stroke_round_rect(box,8,1.5f,maybe_disabled(sel?focus:text_dim));
+            if(sel) fill_round_rect({box.x+4,box.y+4,8,8},4,maybe_disabled(focus));
+        } else {
+            stroke_round_rect(box, 3.0f, 1.0f, maybe_disabled(sel ? focus : border));
+            if (sel) {
+                Rect inner = {box.x + 3.0f, box.y + 3.0f, box.w - 6.0f, box.h - 6.0f};
+                fill_rect(inner, maybe_disabled(focus));
+            }
         }
-
         Rect tr = {box.x + box.w + 8.0f, ir.y, ir.w - box.w - 18.0f, ir.h};
         draw_text_utf8(items[i] ? items[i] : "", tr, maybe_disabled(sel ? text : text_dim));
     }
@@ -7970,9 +8211,10 @@ bool collapsing_header(const char* label, bool* open) {
     draw_widget_chrome(r, g_style.rounding, maybe_disabled(bg), maybe_disabled(border_col), motion.hover, motion.active, focused ? 1.0f : 0.0f);
 
     Rect arrow_r = {r.x + 10.0f, r.y + (r.h - 10.0f) * 0.5f, 10.0f, 10.0f};
-    fill_triangle(arrow_r, slot.progress > 0.5f ? 0 : 2, maybe_disabled(text_dim));
+    fill_triangle(arrow_r,state?0:2,maybe_disabled(state?focus:text_dim));
     Rect text_r = {r.x + 28.0f, r.y, r.w - 32.0f, r.h};
-    draw_text_utf8(vis, text_r, maybe_disabled(text));
+    if(standard_controls()) theme_canvas().text(vis,apply_draw_rect(text_r),maybe_disabled(text),ui_font(.95f,true));
+    else draw_text_utf8(vis,text_r,maybe_disabled(text));
     if (cfx.clip_active) pop_clip();
 
     if (show_body) {
@@ -8011,9 +8253,10 @@ void scroll_area(const char* label, float height, std::function<void()> fn) {
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
 
-    bool had_scroll_prev = slot.content > (r.h - 12.0f);
+    float pad=standard_controls()?std::min(14.f,std::min(r.h,r.w)*.12f):6.f;
+    bool had_scroll_prev = slot.content > (r.h - 2*pad);
     float sb_reserve = had_scroll_prev ? 10.0f : 0.0f;
-    Rect inner = {r.x + 6.0f, r.y + 6.0f, r.w - 12.0f - sb_reserve, r.h - 12.0f};
+    Rect inner = {r.x+pad,r.y+pad,r.w-2*pad-sb_reserve,r.h-2*pad};
     if (inner.w < 0.0f) inner.w = 0.0f;
     if (inner.h < 0.0f) inner.h = 0.0f;
 
@@ -8417,7 +8660,7 @@ GraphicsInfo graphics_info(){GraphicsInfo info;
     info.gpu_dither=internal::g_renderer.gpu.program!=0;
     info.renderer=info.gpu_dither?internal::g_renderer.gpu.renderer:"Cairo/X11";
 #elif defined(_WIN32)
-    info.renderer="Direct2D (cached dither brush)";
+    info.renderer="Direct2D (layered window)";
 #else
     info.renderer="Cairo/X11";
 #endif
@@ -8565,6 +8808,7 @@ static Rect anchored(Rect work,float width,float height,float margin,OverlayAnch
     return {x,y,width,height};
 }
 struct OverlayImpl {
+    internal::DitherRanks ranks;
     OverlayConfig config; std::string title; bool shown=false,positioned=false; FrameInput input;
     float scale=1; int x=0,y=0,width=0,height=0;
 #ifdef _WIN32
@@ -8685,8 +8929,6 @@ bool Overlay::create(const OverlayConfig& config){
     auto* p=new graphics_detail::OverlayImpl;p->config=config;p->title=config.title?config.title:"FT Overlay";
     p->config.title=p->title.c_str();impl_=p;
 #ifdef _WIN32
-    // The native Windows overlay provides per-pixel alpha; shader masking is GLX-only.
-    if(config.transparency==WindowTransparency::BayerDither){close();return false;}
     p->place();
     WNDCLASSEXW wc={sizeof(wc)};wc.lpfnWndProc=graphics_detail::OverlayImpl::proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"FT_Overlay";
     if(!RegisterClassExW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS){close();return false;}
@@ -8714,7 +8956,6 @@ bool Overlay::create(const OverlayConfig& config){
         p->gpu.release(dpy,p->window);
     }
 #endif
-    if(config.transparency==WindowTransparency::BayerDither&&!graphics_info().gpu_dither){close();return false;}
     return true;
 #endif
 }
@@ -8735,7 +8976,9 @@ bool Overlay::render(const std::function<void(Canvas&,Rect)>& draw){
     try{draw(c,{0,0,p->width/p->scale,p->height/p->scale});}catch(...){p->target->EndDraw();throw;}
     if(FAILED(p->target->EndDraw()))return false;
     POINT dst={p->x,p->y},src={0,0};SIZE size={p->width,p->height};
-    BLENDFUNCTION blend={AC_SRC_OVER,0,(BYTE)(internal::clamp01(p->config.opacity)*255),AC_SRC_ALPHA};
+    bool dither=p->config.transparency==WindowTransparency::BayerDither;
+    if (dither) p->ranks.apply(p->pixels,p->width,p->height,p->width*4,p->config.opacity,p->config.dither_size,p->config.dither);
+    BLENDFUNCTION blend={AC_SRC_OVER,0,(BYTE)(dither?255:internal::coverage_unit(p->config.opacity)*255),AC_SRC_ALPHA};
     if(!UpdateLayeredWindow(p->window,nullptr,&dst,&size,p->dc,&src,0,&blend,ULW_ALPHA))return false;
     SetWindowPos(p->window,p->config.window.topmost?HWND_TOPMOST:HWND_NOTOPMOST,p->x,p->y,p->width,p->height,SWP_NOACTIVATE|SWP_SHOWWINDOW);
     ShowWindow(p->window,p->config.window.no_activate?SW_SHOWNOACTIVATE:SW_SHOW);
@@ -8758,9 +9001,12 @@ bool Overlay::render(const std::function<void(Canvas&,Rect)>& draw){
         internal::clamp01(p->config.opacity),p->config.dither_size,p->config.rounding*p->scale,p->config.dither);
     else
 #endif
-    {cr=cairo_create(p->front);cairo_set_operator(cr,CAIRO_OPERATOR_SOURCE);cairo_set_source_surface(cr,p->surface,0,0);cairo_paint(cr);
-        cairo_destroy(cr);Atom opacity=XInternAtom(dpy,"_NET_WM_WINDOW_OPACITY",False);
-        unsigned long value=(unsigned long)(internal::clamp01(p->config.opacity)*4294967295.0);
+    {
+        bool dither=p->config.transparency==WindowTransparency::BayerDither;
+        if (dither) internal::mask_surface(p->surface,p->ranks,p->config.opacity,p->config.dither_size,p->config.dither);
+        cr=cairo_create(p->front);cairo_set_operator(cr,CAIRO_OPERATOR_SOURCE);cairo_set_source_surface(cr,p->surface,0,0);cairo_paint(cr);
+        cairo_destroy(cr);cairo_surface_flush(p->front);Atom opacity=XInternAtom(dpy,"_NET_WM_WINDOW_OPACITY",False);
+        unsigned long value=dither?0xffffffffUL:(unsigned long)(internal::coverage_unit(p->config.opacity)*4294967295.0);
         XChangeProperty(dpy,p->window,opacity,XA_CARDINAL,32,PropModeReplace,(unsigned char*)&value,1);XFlush(dpy);}
 #endif
     p->shown=true;return true;
@@ -8785,7 +9031,6 @@ bool Overlay::set_window_options(const WindowOptions& o){auto* p=(graphics_detai
 void Overlay::set_position(int x,int y){auto* p=(graphics_detail::OverlayImpl*)impl_;if(!p)return;p->x=x;p->y=y;p->positioned=true;}
 bool Overlay::set_transparency(WindowTransparency mode,float opacity,const DitherStyle& style){
     auto* p=(graphics_detail::OverlayImpl*)impl_;if(!p)return false;
-    if(mode==WindowTransparency::BayerDither&&!graphics_info().gpu_dither)return false;
     p->config.transparency=mode;p->config.opacity=std::isfinite(opacity)?internal::clamp01(opacity):1.f;p->config.dither=style;return true;
 }
 FrameInput Overlay::poll_input(){
@@ -15698,6 +15943,7 @@ struct Style {
     std::shared_ptr<const ftui::NativeThemePainter> native_painter;
     std::string deep_theme_name;
     std::string web_css; // application-owned, trusted CSS for the embedded web renderer
+    bool auto_heading=true; // Native: let a short opening text line serve as a title.
 
 };
 
@@ -15922,6 +16168,7 @@ inline ftui::Style to_gui_style(const Style& s) {
     out.deep_theme = s.deep_theme;
     out.font_family = s.font_family;
     out.ink_roughness = s.ink_roughness;
+    out.auto_heading = s.auto_heading;
     out.native_painter = s.native_painter;
     out.deep_theme_name = s.deep_theme_name;
     out.web_css = s.web_css;
@@ -15952,6 +16199,7 @@ inline Style from_gui_style(const ftui::Style& s) {
     out.deep_theme = s.deep_theme;
     out.font_family = s.font_family;
     out.ink_roughness = s.ink_roughness;
+    out.auto_heading = s.auto_heading;
     out.native_painter = s.native_painter;
     out.deep_theme_name = s.deep_theme_name;
     out.web_css = s.web_css;
@@ -16202,7 +16450,10 @@ inline bool create_backend(Mode mode, const Config& cfg) {
     webserver_active_ref() = false;
     if (mode == Mode::Gui) {
         bool ok = ftui::create_window(to_gui_config(cfg));
-        if (ok) ftui::set_command_handler(toggle_webserver_command);
+        if (ok) {
+            style_ref()=from_gui_style(ftui::get_style());
+            ftui::set_command_handler(toggle_webserver_command);
+        }
         return ok;
     }
     if (mode == Mode::Tui) {

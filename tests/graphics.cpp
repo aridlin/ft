@@ -28,6 +28,15 @@ static void list_checks(){
     auto* surface=cairo_image_surface_create(CAIRO_FORMAT_ARGB32,640,480);
     auto* cr=cairo_create(surface);g_renderer.cr=cr;g_drawing=true;g_style=ftui::one_dark_style();
     g_ctx={};g_ctx.content_region={0,0,600,480};g_input={};
+    apply_font();
+    std::vector<TextRange> lines;
+    float width=measure_text_at("alpha be",8);
+    compute_wrapped_ranges("alpha beta",width,true,lines);
+    assert(lines.size()==2 && lines[0].end==5 && lines[1].start==6);
+    ftui::set_next_width(width);
+    ftui::text_wrapped("alpha beta");
+    assert(std::fabs(g_ctx.cursor_y-2*text_line_height()-g_style.item_spacing)<.01f);
+    g_ctx.cursor_y=0;
     std::vector<ftui::ResultRow> rows={{"a","Application","Description","Pinned",nullptr,true},{"b","Disabled","","",nullptr,false,false},{"c","Calculator","1 + 2",""},{"d","File","Document",""}};
     ft::ResultListOptions options;options.visible_rows=2;options.preview_rows=1;
     ft::ResultListState state;state.selected=0;
@@ -64,7 +73,7 @@ static void integration(bool expect_gpu){
         std::vector<unsigned char> pixel(360*240*4);g.glReadPixels(0,0,360,240,GL_RGBA,GL_UNSIGNED_BYTE,pixel.data());
         int solid=0,clear=0;for(size_t i=3;i<pixel.size();i+=4){solid+=pixel[i]>250;clear+=pixel[i]==0;}
         std::printf("frame alpha: solid=%d transparent=%d\n",solid,clear);assert(solid>30000&&clear>30000);
-        assert(ftui::internal::g_dither_surface==nullptr); // GPU never builds the CPU tile.
+        assert(ftui::internal::g_dither_surface==nullptr); // The decorative popup surface stays unused.
         GLuint texture=g.texture;ft::DitherStyle zero;zero.reveal=0;
         g.present(ftui::internal::g_platform.display,ftui::internal::g_platform.window,
             ftui::internal::g_renderer.back_surf,360,240,ft::WindowTransparency::BayerDither,1,8,0,zero,false);

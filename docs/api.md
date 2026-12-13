@@ -35,6 +35,7 @@ bool webserver_button(const char* start_label = "O");
 ```cpp
 void set_backdrop_effect(BackdropEffect effect);
 void set_dither_size(int px);
+void set_dither_style(const DitherStyle& style);
 void set_window_transparency(WindowTransparency mode);
 void set_window_opacity(float opacity);
 void set_window_icon(void* native_icon);

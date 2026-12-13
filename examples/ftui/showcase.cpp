@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
         "default-dark", "catppuccin-mocha", "nord", "gruvbox-dark", "one-dark", "ghostty-green", "signal-geometry"
     };
     static const char* transparency_names[] = {
-        "Opaque", "Plain transparency", "Soft dither", "Windows blur"
+        "Opaque", "Plain transparency", "Bayer dither", "Windows blur"
     };
     static const char* icon_names[] = {
         "Symbol", "Symbol + text"
@@ -136,13 +136,13 @@ int main(int argc, char** argv) {
     while (ft::pump()) {
         ft::begin();
 
+        ft::side_menu_drawer("Feature menu", side_pages, 3, &side_page, 240.0f);
         ft::text("FTUI showcase");
         ft::text_wrapped(
             "Tiny immediate-mode GUI for utility apps. This demo focuses on the higher-value widgets "
             "and layout helpers while keeping the basic flow the same: begin, draw widgets, end.");
         ft::separator();
 
-        ft::side_menu_drawer("Feature menu", side_pages, 3, &side_page, 240.0f);
         if (side_page == 0) {
             ft::text("Side menu navigation");
             ft::text_wrapped("The drawer-style side menu is a denser navigation option for utility apps that have grown past a small tab strip.");
@@ -390,7 +390,7 @@ int main(int argc, char** argv) {
             if (ft::slider_float("Window opacity", &window_opacity, 0.25f, 1.0f)) {
                 ft::set_window_opacity(window_opacity);
             }
-            if (ft::slider_float("Dither motif size", &dither_size, 1.0f, 16.0f)) {
+            if (ft::slider_float("Dither motif size", &dither_size, 4.0f, 24.0f)) {
                 ft::set_dither_size((int)(dither_size + 0.5f));
             }
         });

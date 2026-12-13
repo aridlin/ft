@@ -46,30 +46,60 @@ if (ft::collapsing_header("Details", &details_open)) {
 }
 ```
 
+## Headings and metrics
+
+Use `heading` for a section title. A metric displays a formatted value and an optional history from oldest to newest. The application supplies units and precision. This example uses a three-column row in native and web mode. Web rows stack on small screens. Terminal mode prints one line per metric.
+
+```cpp
+ft::heading("Queue health");
+ft::row(3, [&] {
+    ft::metric("Waiting", "14", {10, 4, 8, 11, 14});
+    ft::metric("Completed", "98%", {92, 95, 94, 98}, ft::DataColor::Success);
+    ft::metric("Retries", "2", {5, 5, 3, 2}, ft::DataColor::Warning);
+});
+```
+
+Trends scale independently between their finite minimum and maximum. Constant series draw a centered line. Nonfinite values are skipped. The widget keeps the high and low points of each sample bucket and draws at most 200 points in GUI and web mode, or 20 characters in the terminal. Use the displayed value for precise readings.
+
 ## Tables
 
-Keep a separate `TableState` for each table outside the loop:
+Keep a separate state and search buffer for each table outside the frame loop.
 
 ```cpp
-ft::TableRows rows = {{"Alice", "Ready"}, {"Bob", "Waiting"}};
+ft::TableRows rows = {{"Alice", "Ready", "10"}, {"Bob", "Waiting", "2"}};
 ft::TableState state;
+ft::TableOptions options;
+options.numeric_columns = {2};
+options.marker = [&](int source, int column) {
+    if (column != 1) return ft::DataColor::Plain;
+    return rows[source][column] == "Ready" ? ft::DataColor::Success : ft::DataColor::Warning;
+};
+char query[96] = {};
 ```
 
-During rendering:
+During rendering, pass the query directly to the table.
 
 ```cpp
-ft::TableOptions options;
-options.visible_rows = 8;
-if (ft::table("People", {"Name", "Status"}, rows, state, options)) {
-    // Selection or sorting changed.
-}
+ft::input("Search", query, sizeof(query));
+options.filter = query;
+ft::table("People", {"Name", "Status", "Jobs"}, rows, state, options);
 ```
 
-`TableRows` owns its strings. `selected_row` is a **source row index**, even after sorting; `-1` means no selection. `first_row` is an offset into sorted display order. Inserting, removing, or reordering source records can change which record an index identifies, so reconcile selection in application code.
+- `selected_row` indexes the original rows. A hidden selection survives filtering. The value is `-1` when nothing is selected. If you reorder or remove source records, reconcile the selection in your application.
+- `filter` matches a substring of any cell. ASCII letters ignore case and other UTF-8 bytes match exactly. Changing the query resets `first_row`, the offset into display order. Read `matching_rows` after rendering for the count.
+- Sorting is stable. By default it compares strings, treating missing cells as empty. Columns in `numeric_columns` compare finite decimal numbers parsed by C++17 `from_chars` with a period as the decimal separator. Invalid and missing numbers sort last in both directions. Set `sortable=false` to lock the current order.
+- `marker` receives the original row index and zero-based column of each visible, present cell. Return `Plain` to leave it alone. The other roles add a colored dot in GUI and web mode and color the terminal text. Keep the status in the text as well.
+- The table returns true on selection or sorting changes. Scrolling, paging and changing the filter alone return false.
 
-Sorting is stable and lexicographic: numeric strings are not sorted numerically. Repeated header activation toggles descending order. Missing cells compare as empty strings; extra cells add unnamed columns. `TableOptions` controls visible rows, headers, stripes, and user sorting. Disabling sortable headers does not inherently erase an existing `sort_column` in your state.
+| Backend | Sort | Navigate |
+| --- | --- | --- |
+| GUI | Click a column header to sort or reverse it | Click a row, scroll, or use Up, Down, Home, End, Page Up and Page Down |
+| TUI | Focus the grid with Tab. Left and Right cycle sort columns. Enter reverses the order. | Up and Down select records. The wheel scrolls the grid. |
+| Web | Activate the column header | Click a row or tab to its first cell. Previous and Next move between pages. |
 
-GUI tables provide fixed headers, clipped columns, wheel scrolling, and keyboard selection. Web/TUI use Previous/Next paging and first-cell selection. Pagination can change `first_row` without returning true; do not interpret the return value as a complete state-change notification.
+The state owns the last sorted index and a copy of the active sort column. Each frame checks the keys for changes, including in-place edits. A change to another column updates its displayed values and filter matches without repeating the sort. Unsorted, unfiltered views use source indices directly. A filter scans the data each frame.
+
+See the [build monitor](../examples/ft_builds.cpp) for a complete application.
 
 ## Context menus
 

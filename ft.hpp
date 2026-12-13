@@ -79,6 +79,7 @@
 #include <memory>
 #include <cstring>
 #include <cstdint>
+#include <charconv>
 #include <cstdio>
 #include <cstdarg>
 #include <cmath>
@@ -137,6 +138,12 @@ inline const std::vector<std::string>& completions() {
     }
     return values;
 }
+template<class C>
+inline float luminance(C color) {
+    auto linear=[](float v){return v<=.04045f?v/12.92f:std::pow((v+.055f)/1.055f,2.4f);};
+    return .2126f*linear(color.r)+.7152f*linear(color.g)+.0722f*linear(color.b);
+}
+
 // Palette from Signal Geometry's geometric-code.css, shared by GUI and web.
 template<class C>
 constexpr C signal_color(unsigned rgb) {
@@ -377,34 +384,140 @@ struct ContextMenuOptions {
 };
 int context_menu(const char* id, const ContextMenuItem* items, int count,
                  const ContextMenuOptions& options = {}, bool open = false);
+enum class DataColor { Plain, Accent, Success, Warning };
 struct TableOptions {
     int visible_rows = 8;
     bool headers = true;
     bool striped = true;
     bool sortable = true;
+    std::string filter; // Substring across all cells, ASCII case-insensitive.
+    std::function<DataColor(int source_row,int column)> marker; // Optional dot before a cell.
+    std::vector<int> numeric_columns; // Zero-based. Missing and malformed numbers sort last.
 };
+using TableRows = std::vector<std::vector<std::string>>;
+namespace table_detail {
+struct OrderCache {
+    int column = -1;
+    bool descending = false, numeric = false;
+    std::string filter;
+    std::vector<std::string> keys;
+    std::vector<int> sorted, filtered;
+};
+inline std::string_view cell(const std::vector<std::string>& row, int column) {
+    return column >= 0 && column < (int)row.size() ? std::string_view(row[column]) : std::string_view{};
+}
+inline bool matches(const std::vector<std::string>& row, std::string_view filter) {
+    auto fold=[](unsigned char c) { return c>='A' && c<='Z' ? c+32 : int(c); };
+    for (const auto& value:row) {
+        auto it=std::search(value.begin(),value.end(),filter.begin(),filter.end(),
+            [&](char a,char b){return fold(a)==fold(b);});
+        if (it!=value.end()) return true;
+    }
+    return false;
+}
+inline double number(std::string_view s) {
+    if (s.empty()) return NAN;
+    double v;
+    auto end=s.data()+s.size();
+    auto result=std::from_chars(s.data(),end,v);
+    return result.ec==std::errc{} && result.ptr==end && std::isfinite(v) ? v : NAN;
+}
+} // namespace table_detail
 struct TableState {
-    int selected_row = -1; // Source row index, even after sorting.
+    int selected_row = -1; // Source row index, even after sorting and filtering.
     int sort_column = -1;
     bool descending = false;
     int first_row = 0;
+    int matching_rows = 0;
+    table_detail::OrderCache cache; // Owned snapshots, never pointers into caller data.
 };
-using TableRows = std::vector<std::vector<std::string>>;
-// Shared order calculation: missing cells are empty, ties retain source order.
-inline std::vector<int> table_order(const TableRows& rows, int columns, TableState& state) {
-    if (state.selected_row < -1 || state.selected_row >= (int)rows.size()) state.selected_row=-1;
-    if (state.sort_column < -1 || state.sort_column >= columns) state.sort_column=-1;
-    std::vector<int> order(rows.size());
-    for (size_t i=0; i<rows.size(); ++i) order[i]=(int)i;
-    if (state.sort_column>=0) {
-        size_t col=(size_t)state.sort_column;
-        std::stable_sort(order.begin(),order.end(),[&](int a,int b) {
-            std::string_view av=col<rows[a].size() ? std::string_view(rows[a][col]) : std::string_view{};
-            std::string_view bv=col<rows[b].size() ? std::string_view(rows[b][col]) : std::string_view{};
-            return state.descending ? av>bv : av<bv;
-        });
+
+namespace table_detail {
+inline int columns(const TableRows& rows, int headers) {
+    for (const auto& row:rows) headers=std::max(headers,(int)row.size());
+    return headers;
+}
+inline void toggle(TableState& s, int column) {
+    s.descending=s.sort_column==column && !s.descending;
+    s.sort_column=column;
+    s.first_row=0;
+}
+
+// A plain unsorted table needs no index array. Compare only the active sort
+// column so edits through existing std::string references are never missed.
+struct View {
+    const std::vector<int>* index=nullptr;
+    int count=0;
+    int operator[](int i) const { return index ? (*index)[i] : i; }
+    int position(int source) const {
+        if (source<0) return -1;
+        if (!index) return source<count ? source : -1;
+        auto it=std::find(index->begin(),index->end(),source);
+        return it==index->end() ? -1 : int(it-index->begin());
     }
-    return order;
+};
+inline View prepare(const TableRows& rows, int columns, TableState& s, const TableOptions& opts) {
+    auto& cache=s.cache;
+    if (s.selected_row < -1 || s.selected_row >= (int)rows.size()) s.selected_row=-1;
+    if (s.sort_column < -1 || s.sort_column >= columns) s.sort_column=-1;
+    if (cache.filter!=opts.filter) { cache.filter=opts.filter; s.first_row=0; }
+    View view{nullptr,(int)rows.size()};
+    if (s.sort_column>=0) {
+        int col=s.sort_column;
+        const auto& nums=opts.numeric_columns;
+        bool numeric=std::find(nums.begin(),nums.end(),col)!=nums.end();
+        bool dirty=cache.column!=col || cache.descending!=s.descending ||
+                   cache.numeric!=numeric || cache.keys.size()!=rows.size();
+        if (!dirty) {
+            for (size_t i=0;i<rows.size();++i)
+                if (cache.keys[i]!=cell(rows[i],col)) { dirty=true; break; }
+        }
+        if (dirty) {
+            cache.keys.resize(rows.size());
+            cache.sorted.resize(rows.size());
+            std::vector<double> numbers;
+            if (numeric) numbers.reserve(rows.size());
+            for (size_t i=0;i<rows.size();++i) {
+                cache.keys[i]=cell(rows[i],col);
+                cache.sorted[i]=(int)i;
+                if (numeric) numbers.push_back(number(cache.keys[i]));
+            }
+            std::stable_sort(cache.sorted.begin(),cache.sorted.end(),[&](int a,int b) {
+                if (numeric) {
+                    if (std::isnan(numbers[a])) return false;
+                    if (std::isnan(numbers[b])) return true;
+                    return s.descending ? numbers[a]>numbers[b] : numbers[a]<numbers[b];
+                }
+                return s.descending ? cache.keys[a]>cache.keys[b] : cache.keys[a]<cache.keys[b];
+            });
+            cache.column=col;
+            cache.descending=s.descending;
+            cache.numeric=numeric;
+        }
+        view.index=&cache.sorted;
+    }
+    if (!opts.filter.empty()) {
+        cache.filtered.clear();
+        for (int i=0;i<view.count;++i) {
+            int source=view[i];
+            if (matches(rows[source],opts.filter)) cache.filtered.push_back(source);
+        }
+        view={&cache.filtered,(int)cache.filtered.size()};
+    }
+    s.matching_rows=view.count;
+    return view;
+}
+} // namespace table_detail
+
+inline std::vector<int> table_order(const TableRows& rows, int columns, TableState& state,
+                                    const TableOptions& options) {
+    auto view=table_detail::prepare(rows,columns,state,options);
+    std::vector<int> result(view.count);
+    for (int i=0;i<view.count;++i) result[i]=view[i];
+    return result;
+}
+inline std::vector<int> table_order(const TableRows& rows, int columns, TableState& state) {
+    return table_order(rows,columns,state,{});
 }
 
 bool table(const char* label, const std::vector<std::string>& headers,
@@ -2924,11 +3037,11 @@ Style gruvbox_dark_style() {
 }
 Style one_dark_style() {
     Style s;
-    s.background = {0.157f,0.173f,0.204f,1}; s.panel = {0.173f,0.192f,0.227f,1};
-    s.text = {0.671f,0.698f,0.749f,1}; s.text_dim = {0.435f,0.467f,0.522f,1};
-    s.border = {0.208f,0.231f,0.271f,1}; s.button = {0.173f,0.192f,0.227f,1};
+    s.background = {0.094f,0.106f,0.137f,1}; s.panel = {0.137f,0.157f,0.196f,1};
+    s.text = {0.915f,0.931f,0.957f,1}; s.text_dim = {0.691f,0.733f,0.806f,1};
+    s.border = {0.316f,0.351f,0.414f,1}; s.button = {0.208f,0.231f,0.271f,1};
     s.button_hover = {0.208f,0.231f,0.271f,1}; s.button_active = {0.247f,0.278f,0.329f,1};
-    s.input_bg = {0.145f,0.161f,0.192f,1}; s.input_focus = {0.380f,0.686f,0.937f,1};
+    s.input_bg = {0.112f,0.126f,0.158f,1}; s.input_focus = {0.380f,0.686f,0.937f,1};
     s.accent = s.input_focus; s.warning = {0.878f,0.423f,0.458f,1}; s.success = {0.596f,0.757f,0.420f,1};
     s.window_padding=20; s.item_spacing=10; s.item_height=36; s.rounding=6; s.border_width=1; s.font_size=16;
     return s;
@@ -2991,11 +3104,7 @@ Style signal_geometry_style() {
         return true;
     };
     painter->button_text = [](Color fill, Color fallback) {
-        auto linear = [](float channel) {
-            return channel <= .04045f ? channel / 12.92f : std::pow((channel + .055f) / 1.055f, 2.4f);
-        };
-        const float luminance = .2126f * linear(fill.r) + .7152f * linear(fill.g) + .0722f * linear(fill.b);
-        return luminance > .19f ? theme_detail::signal_color<Color>(0x140f12) : fallback;
+        return theme_detail::luminance(fill) > .19f ? theme_detail::signal_color<Color>(0x140f12) : fallback;
     };
     s.native_painter = std::move(painter);
     return s;
@@ -5732,6 +5841,9 @@ static bool button_impl(const char* label, const Color* tint_override, const Col
     Rect text_r = offset_rect(r, 0.0f, motion.active * 1.0f);
     Color label_color=lerp_color(text_dim,text,.72f+motion.hover*.20f+motion.active*.08f);
     if (paper_ink()) label_color=(bg.r*.2126f+bg.g*.7152f+bg.b*.0722f)<.179f ? Color{1,1,1,1} : Color{0,0,0,1};
+    if (g_style.deep_theme==DeepTheme::Standard && (tint_override || tint_role)) {
+        label_color=theme_detail::luminance(bg)>.179f?Color{0,0,0,1}:Color{1,1,1,1};
+    }
     if (g_style.native_painter && g_style.native_painter->button_text)
         label_color=g_style.native_painter->button_text(bg,label_color);
     draw_text_utf8_centered(vis,text_r,maybe_disabled(label_color));
@@ -7288,16 +7400,16 @@ bool table(const char* label, const std::vector<std::string>& headers,
     using namespace internal;
     if (!g_drawing) return false;
     WidgetColorScope colors;
-    int columns=(int)headers.size();
-    for (const auto& r:rows) columns=std::max(columns,(int)r.size());
-    if (!columns) { text(label); text("(empty table)"); return false; }
+    int columns=table_detail::columns(rows,(int)headers.size());
+    if (!columns) {
+        table_detail::prepare(rows,columns,state,options);
+        state.first_row=0;
+        text(label ? label : ""); text("(empty table)"); return false;
+    }
     char vis[128]; const char* hs;
     split_label(label ? label : "##table",vis,sizeof(vis),&hs);
     int id=hash_str(hs);
-    auto order=table_order(rows,columns,state);
     int visible=std::max(1,options.visible_rows);
-    int max_first=std::max(0,(int)rows.size()-visible);
-    state.first_row=std::max(0,std::min(state.first_row,max_first));
     float h=std::max(20.0f,g_style.item_height);
     Rect body={}, outer=next_labeled_rect(vis,h*(visible+(options.headers?1:0)),&body);
     register_focusable(id);
@@ -7305,53 +7417,84 @@ bool table(const char* label, const std::vector<std::string>& headers,
     bool enabled=widget_interaction_enabled();
     bool focused=is_widget_focused(id), changed=false;
     if (enabled && hit && g_input.mouse_pressed) { set_widget_focus(id,false); focused=true; }
+    float cw=body.w/columns;
+    if (enabled && hit && options.headers && options.sortable && g_input.mouse_pressed && g_input.mouse_y<body.y+h) {
+        table_detail::toggle(state,std::min(columns-1,int((g_input.mouse_x-body.x)/cw)));
+        changed=true;
+    }
+    auto order=table_detail::prepare(rows,columns,state,options);
+    int max_first=std::max(0,order.count-visible);
+    state.first_row=std::clamp(state.first_row,0,max_first);
     if (enabled && hit && g_input.wheel_y!=0) {
-        state.first_row=std::max(0,std::min(max_first,state.first_row+(g_input.wheel_y<0?3:-3)));
+        state.first_row=std::clamp(state.first_row+(g_input.wheel_y<0?3:-3),0,max_first);
         g_input.wheel_y=0;
     }
-    if (enabled && focused && !order.empty() && (g_input.key_up || g_input.key_down)) {
-        auto it=std::find(order.begin(),order.end(),state.selected_row);
-        int at=it==order.end() ? (g_input.key_down?-1:(int)order.size()) : (int)(it-order.begin());
-        at=std::max(0,std::min((int)order.size()-1,at+(g_input.key_down?1:-1)));
-        changed=state.selected_row!=order[at]; state.selected_row=order[at];
+    if (enabled && focused && order.count && (g_input.key_up || g_input.key_down ||
+        g_input.key_page_up || g_input.key_page_down || g_input.key_home || g_input.key_end)) {
+        int at=order.position(state.selected_row);
+        if (g_input.key_home) at=0;
+        else if (g_input.key_end) at=order.count-1;
+        else if (at<0) at=state.first_row+((g_input.key_up||g_input.key_page_up)?visible-1:0);
+        else at+=g_input.key_page_down?visible:g_input.key_page_up?-visible:g_input.key_down?1:-1;
+        at=std::clamp(at,0,order.count-1);
+        changed|=state.selected_row!=order[at]; state.selected_row=order[at];
         if (at<state.first_row) state.first_row=at;
         if (at>=state.first_row+visible) state.first_row=at-visible+1;
-        g_input.key_up=g_input.key_down=false;
+        g_input.key_up=g_input.key_down=g_input.key_page_up=g_input.key_page_down=false;
+        g_input.key_home=g_input.key_end=false;
     }
     push_clip(body);
     fill_rect(body,maybe_disabled(resolve_color(ColorRole::InputBg)));
-    float cw=body.w/columns;
+    auto color=[](ColorRole role){return maybe_disabled(resolve_color(role));};
     if (options.headers) {
         for (int c=0;c<columns;++c) {
             Rect cell={body.x+c*cw,body.y,cw,h};
-            fill_rect(cell,maybe_disabled(resolve_color(ColorRole::Panel)));
-            if (enabled && options.sortable && g_input.mouse_pressed && rect_contains(cell,g_input.mouse_x,g_input.mouse_y)) {
-                state.descending=state.sort_column==c ? !state.descending : false;
-                state.sort_column=c; order=table_order(rows,columns,state); changed=true;
-            }
-            std::string name=c<(int)headers.size()?headers[c]:"";
-            push_clip(cell);
+            bool hot=enabled && options.sortable && rect_contains(cell,g_input.mouse_x,g_input.mouse_y);
+            fill_rect(cell,color(hot?ColorRole::ButtonHover:ColorRole::Panel));
             bool sorted=state.sort_column==c;
-            draw_text_utf8(name.c_str(),{cell.x+6,cell.y,std::max(0.0f,cell.w-(sorted?30:12)),cell.h},maybe_disabled(resolve_color(ColorRole::Text)));
-            if (sorted) fill_triangle({cell.x+cell.w-18,cell.y+(cell.h-6)*0.5f,10,6},state.descending?0:1,maybe_disabled(resolve_color(ColorRole::TextDim)));
+            const char* name=c<(int)headers.size()?headers[c].c_str():"";
+            push_clip(cell);
+            draw_text_utf8(name,{cell.x+12,cell.y,std::max(0.f,cw-(sorted?36:20)),h},color(sorted?ColorRole::Text:ColorRole::TextDim));
+            if (sorted) fill_triangle({cell.x+cw-20,cell.y+(h-6)*.5f,10,6},state.descending?0:1,color(ColorRole::Accent));
+            pop_clip();
+        }
+        fill_rect({body.x,body.y+h-1,body.w,1},color(ColorRole::Border));
+    }
+    if (!order.count) {
+        Rect empty={body.x,body.y+(options.headers?h:0),body.w,visible*h};
+        draw_text_utf8_centered(options.filter.empty()?"No rows":"No matches",empty,color(ColorRole::TextDim));
+    }
+    for (int v=0;v<visible && state.first_row+v<order.count;++v) {
+        int source=order[state.first_row+v];
+        Rect rr={body.x,body.y+(v+(options.headers?1:0))*h,body.w,h};
+        bool hot=enabled && rect_contains(rr,g_input.mouse_x,g_input.mouse_y);
+        if (hot && g_input.mouse_pressed) {
+            changed|=state.selected_row!=source; state.selected_row=source;
+        }
+        bool selected=state.selected_row==source;
+        if (selected || hot || (options.striped && (state.first_row+v)%2))
+            fill_rect(rr,color(selected?ColorRole::ButtonActive:hot?ColorRole::ButtonHover:ColorRole::Panel));
+        if (selected) fill_rect({rr.x,rr.y,3,h},color(ColorRole::Accent));
+        for (int c=0;c<columns && c<(int)rows[source].size();++c) {
+            Rect cell={rr.x+c*cw,rr.y,cw,h};
+            push_clip(cell);
+            float pad=12;
+            if (options.marker) {
+                DataColor mark=options.marker(source,c);
+                if (mark!=DataColor::Plain) {
+                    ColorRole role=mark==DataColor::Success?ColorRole::Success:mark==DataColor::Warning?ColorRole::Warning:ColorRole::Accent;
+                    fill_round_rect({cell.x+pad,cell.y+h*.5f-4,8,8},4,color(role));
+                    pad+=16;
+                }
+            }
+            draw_text_utf8(rows[source][c].c_str(),{cell.x+pad,cell.y,std::max(0.f,cw-pad-8),h},color(ColorRole::Text));
             pop_clip();
         }
     }
-    for (int v=0;v<visible && state.first_row+v<(int)order.size();++v) {
-        int source=order[state.first_row+v];
-        Rect rr={body.x,body.y+(v+(options.headers?1:0))*h,body.w,h};
-        if (enabled && g_input.mouse_pressed && rect_contains(rr,g_input.mouse_x,g_input.mouse_y)) {
-            changed|=state.selected_row!=source; state.selected_row=source;
-        }
-        if (state.selected_row==source || (options.striped && v%2))
-            fill_rect(rr,maybe_disabled(resolve_color(state.selected_row==source?ColorRole::ButtonActive:ColorRole::Panel)));
-        for (int c=0;c<columns;++c) {
-            Rect cell={rr.x+c*cw,rr.y,cw,h};
-            push_clip(cell);
-            draw_text_utf8(c<(int)rows[source].size()?rows[source][c].c_str():"",{cell.x+6,cell.y,cell.w-12,cell.h},maybe_disabled(resolve_color(ColorRole::Text)));
-            pop_clip();
-            fill_rect({cell.x+cell.w-1,cell.y,1,cell.h},maybe_disabled(resolve_color(ColorRole::Border)));
-        }
+    if (max_first>0) {
+        float track=visible*h, thumb=std::max(8.f,track*visible/order.count);
+        fill_round_rect({body.x+body.w-6,body.y+(options.headers?h:0)+(track-thumb)*state.first_row/max_first,4,thumb},
+                        2,color(ColorRole::TextDim));
     }
     pop_clip();
     stroke_round_rect(body,0,1,maybe_disabled(resolve_color(focused?ColorRole::InputFocus:ColorRole::Border)));
@@ -8928,6 +9071,8 @@ bool slider_float(const char* label, float* value, float min_v, float max_v);
 bool tabs(const char* const* labels, int count, int* selected);
 bool side_menu(const char* label, const char* const* items, int count, int* selected);
 bool dropdown(const char* label, const char* const* items, int count, int* selected, int popup_rows = 8);
+bool data_table(const char* label, const std::vector<std::string>& headers,
+                const ftui::TableRows& rows, ftui::TableState& state, const ftui::TableOptions& opts);
 bool listbox(const char* label, const char* const* items, int count, int* selected, int visible_rows = 6);
 bool radio_group(const char* label, const char* const* items, int count, int* selected, int columns = 1);
 bool collapsing_header(const char* label, bool* open = nullptr);
@@ -11059,6 +11204,98 @@ bool side_menu(const char* label, const char* const* items, int count, int* sele
     return changed;
 }
 
+bool data_table(const char* label, const std::vector<std::string>& headers,
+                const ftui::TableRows& rows, ftui::TableState& state, const ftui::TableOptions& opts) {
+    using namespace detail;
+    using namespace ftui::table_detail;
+    App& a=app();
+    const auto& s=a.style;
+    int cols=columns(rows,(int)headers.size()), visible=std::max(1,opts.visible_rows);
+    std::string name=visible_label(label);
+    if (!name.empty()) text(name.c_str());
+    if (!cols) { prepare(rows,cols,state,opts); state.first_row=0; text("No rows"); return false; }
+    Rect box{a.content_x,a.cursor_y,consume_width(a.content_w),visible+2+int(opts.headers)};
+    unsigned id=hash_label(label);
+    bool focused=register_focus(id,box);
+    bool hit=contains(box,a.in.mouse_x,a.in.mouse_y);
+    bool clicked=!disabled() && hit && a.in.mouse_released;
+    int width=box.w-2, left=box.x+1, top=box.y+1;
+    int shown=std::min(cols,std::max(1,width/5));
+    int origin=std::clamp(state.sort_column,0,cols-1);
+    origin=std::max(0,origin-shown+1);
+    bool changed=false;
+    if (!disabled() && opts.sortable && opts.headers) {
+        if (clicked && a.in.mouse_y==top && a.in.mouse_x>=left && a.in.mouse_x<left+width) {
+            toggle(state,origin+((a.in.mouse_x-left+1)*shown-1)/width);
+            changed=true;
+        } else if (focused && (a.in.left || a.in.right)) {
+            int col=state.sort_column;
+            if (col<0 || col>=cols) col=a.in.left?cols-1:0;
+            else col=(col+(a.in.left?cols-1:1))%cols;
+            toggle(state,col);
+            changed=true;
+        } else if (focused && a.in.enter) {
+            toggle(state,state.sort_column>=0 && state.sort_column<cols?state.sort_column:0);
+            changed=true;
+        }
+    }
+    auto view=prepare(rows,cols,state,opts);
+    origin=std::clamp(state.sort_column-shown+1,0,cols-shown);
+    int body=top+int(opts.headers), last=std::max(0,view.count-visible);
+    state.first_row=std::clamp(state.first_row,0,last);
+    if (!disabled() && hit && a.in.wheel) {
+        state.first_row=std::clamp(state.first_row+a.in.wheel,0,last);
+        consume_wheel();
+    }
+    if (!disabled() && view.count) {
+        int at=-1;
+        if (clicked && a.in.mouse_y>=body && a.in.mouse_y<body+visible) {
+            at=state.first_row+a.in.mouse_y-body;
+        } else if (focused && (a.in.up || a.in.down)) {
+            at=view.position(state.selected_row);
+            if (at<0) at=state.first_row+(a.in.up?visible-1:0);
+            else at+=a.in.up?-1:1;
+            at=std::clamp(at,0,view.count-1);
+        }
+        if (at>=0 && at<view.count) {
+            changed|=state.selected_row!=view[at];
+            state.selected_row=view[at];
+            state.first_row=std::clamp(state.first_row,at-visible+1,at);
+        }
+    }
+    draw_box(box,focused?s.accent:s.border,s.panel);
+    if (!view.count) draw_text(left,body,opts.filter.empty()?"No rows":"No matches",s.text_dim,s.panel,false,width);
+    for (int v=opts.headers?-1:0;v<visible && v+state.first_row<view.count;++v) {
+        bool header=v<0;
+        int source=header?-1:view[state.first_row+v];
+        bool selected=!header && source==state.selected_row;
+        Color bg=selected?s.button_active:header || (opts.striped && (state.first_row+v)%2)?s.panel_alt:s.panel;
+        fill_rect({left,body+v,width,1},bg);
+        if (selected) put(left,body+v,'>',s.accent,bg,true);
+        for (int i=0;i<shown;++i) {
+            int col=origin+i, x=left+i*width/shown+1, w=left+(i+1)*width/shown-x;
+            Color fg=header?s.text_dim:s.text;
+            if (header && col==state.sort_column) {
+                put(x-1,top,state.descending?'v':'^',s.accent,bg,true);
+                fg=s.accent;
+            } else if (!header && opts.marker && col<(int)rows[source].size()) {
+                auto mark=opts.marker(source,col);
+                if (mark==ftui::DataColor::Success) fg=s.success;
+                if (mark==ftui::DataColor::Warning) fg=s.warning;
+                if (mark==ftui::DataColor::Accent) fg=s.accent;
+            }
+            const auto& cells=header?headers:rows[source];
+            if (col<(int)cells.size()) draw_text(x,body+v,cells[col],fg,bg,header||selected,w);
+        }
+    }
+    if (last>0) {
+        auto range=std::to_string(state.first_row+1)+"-"+std::to_string(state.first_row+visible)+"/"+std::to_string(view.count);
+        if ((int)range.size()<width) draw_text(left+width-(int)range.size(),body+visible,range,s.text_dim,s.panel);
+    }
+    a.cursor_y+=box.h+1;
+    return changed;
+}
+
 bool listbox(const char* label, const char* const* items, int count, int* selected, int visible_rows) {
     using namespace detail;
     App& a = app();
@@ -11674,6 +11911,8 @@ void set_status(int code, const char* text);
 using CommandHandler = bool (*)(const char* command);
 void set_command_handler(CommandHandler handler);
 
+bool data_table(const char* label, const std::vector<std::string>& headers,
+                const ftui::TableRows& rows, ftui::TableState& state, const ftui::TableOptions& opts);
 void html(const char* markup);
 void text(const char* label);
 void text_wrapped(const char* text);
@@ -14003,6 +14242,76 @@ static void append_css() {
     c.out += "@media(prefers-color-scheme:dark){.accent{color:#fff}.warning,.success{color:#050505}}@media(max-width:720px){main{margin:0;padding:14px;border-width:2px;box-shadow:none}.ft-row{grid-template-columns:1fr!important}.ft-toast-stack{left:10px;right:10px;bottom:10px;width:auto;align-items:stretch}.ft-toast{width:100%}}";
     c.out += "@media(prefers-reduced-motion:reduce){main,button,.ft-toast{transition:none;animation:none}.ft-toast{opacity:1;transform:none}.ft-toast-out{opacity:0}}";
     c.out += ".ft-progress{position:relative;border:1px solid var(--border);background:var(--paper);min-height:12px}.ft-progress-fill{height:100%;background:var(--accent)}.ft-progress>span{position:absolute;top:0;left:50%;transform:translateX(-50%);padding:0 8px;background:var(--paper);color:var(--ink)}";
+    if (s.deep_theme==DeepTheme::Standard) {
+        auto foreground=[](Color color) {
+            return ftui::theme_detail::luminance(color)>.179f?"#000":"#fff";
+        };
+        c.out+=std::string(":root{--accent-fg:")+foreground(s.accent)+";--success-fg:"+foreground(s.success)+
+               ";--warning-fg:"+foreground(s.warning)+"}";
+        c.out+=R"CSS(
+:root{color-scheme:light;--desk:#edf1f6;--paper:#fff;--paper2:#f6f8fb;--ink:#192339;--muted:#516079;--faint:#67748a;
+ --border:#d4dce7;--button:#f5f7fb;--hover:#e9eff8;--active:#dbe8fc;--input:white;--radius:8px}
+)CSS";
+        const char* dark=R"CSS(
+:root{color-scheme:dark;--desk:#131720;--paper:#1c212c;--paper2:#232b38;--ink:#eef3fb;--muted:#b3bfd3;--faint:#98a6bb;
+ --border:#3c495e;--button:#293344;--hover:#313f53;--active:#324969;--input:#171e29}
+)CSS";
+        if (c.cfg.dark_mode) c.out+=dark;
+        else if (c.cfg.respect_browser_dark_mode) c.out+=std::string("@media(prefers-color-scheme:dark){")+dark+"}";
+        c.out+=R"CSS(
+body{font:15px/1.45 system-ui,sans-serif}
+main{padding:clamp(16px,3vw,32px);border:1px solid var(--border);border-radius:16px;box-shadow:0 6px 24px #17294b0a}
+main.ft-updating{opacity:1;transform:none}
+form{gap:14px}
+.ft-title{font:700 26px/1.25 system-ui,sans-serif;letter-spacing:-.03em;text-transform:none;text-shadow:none}
+.ft-text,.ft-label,.ft-toast-body{font-weight:550}
+.ft-label{text-transform:none;font-size:14px;letter-spacing:0}
+hr{filter:none;border-width:1px}
+button,input,textarea,select,.ft-log,.ft-scroll,details,.ft-modal>section,.ft-command-shell,.ft-toast,.ft-progress{
+ border-width:1px;border-radius:var(--radius);box-shadow:none;filter:none}
+button{font:600 14px/1.3 system-ui,sans-serif;text-transform:none}
+button:active{transform:none;box-shadow:none}
+.ft-tabs .sel,button.sel{box-shadow:none}
+button.accent,button.success,button.warning{border-color:transparent}
+button.accent{color:var(--accent-fg)}button.success{color:var(--success-fg)}button.warning{color:var(--warning-fg)}
+button:is(.accent,.success,.warning):enabled:hover{box-shadow:inset 0 0 0 100px #ffffff20}
+.ft-modal>section,.ft-toast,.ft-command-shell{box-shadow:0 8px 32px #0002}
+.ft-toast{border-left-width:4px}
+.ft-progress{overflow:hidden}
+input[type=range]::-webkit-slider-runnable-track{border:0;box-shadow:none;border-radius:8px;height:6px}
+input[type=range]::-webkit-slider-thumb{box-shadow:none;border:2px solid var(--accent);width:18px;height:18px;margin-top:-6px}
+input[type=range]::-moz-range-track,input[type=range]::-moz-range-thumb{box-shadow:none;border-width:1px}
+@media(max-width:720px){main{border:0;border-radius:0;box-shadow:none}}
+)CSS";
+    }
+    c.out+=R"CSS(
+.ft-data{min-width:0}
+.ft-grid-scroll{overflow:auto;border:1px solid var(--border);border-radius:var(--radius,0)}
+.ft-data table{border-collapse:collapse;width:100%;text-align:left;font-variant-numeric:tabular-nums}
+.ft-data caption{text-align:left;font-weight:650;padding:12px 14px;border-bottom:1px solid var(--border)}
+.ft-data th,.ft-data td{padding:10px 14px;white-space:nowrap;position:relative}
+.ft-data th{background:var(--paper2);color:var(--muted);font-size:.92em;border-bottom:1px solid var(--border)}
+.ft-data th[aria-sort]::after{content:"";display:inline-block;margin-inline-start:8px;vertical-align:middle;
+ border:5px solid transparent;border-top:0;border-bottom:6px solid currentColor}
+.ft-data th[aria-sort=descending]::after{transform:rotate(180deg)}
+.ft-data table button{position:static;color:inherit;background:none;filter:none;border:0;box-shadow:none;
+ min-height:0;padding:0;text-align:left;text-transform:none;transform:none;font:inherit;font-weight:600}
+.ft-data table button::before{display:none}
+.ft-data th button::after{content:"";position:absolute;inset:0}
+.ft-data table button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.ft-data td i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;vertical-align:middle}
+.ft-data tbody tr:has(button:enabled){cursor:pointer}
+.ft-data tr.stripe{background:var(--paper2)}
+.ft-data tbody tr:hover,.ft-data th:has(button:enabled):hover{background:var(--hover)}
+.ft-data tr[aria-current]{background:var(--active);box-shadow:inset 3px 0 var(--accent)}
+.ft-pager{display:flex;align-items:center;justify-content:space-between;margin-top:10px;gap:6px}
+.ft-pager span{font-size:.9em;color:var(--muted);font-variant-numeric:tabular-nums}
+.ft-metric{min-width:0;border:1px solid var(--border);border-radius:var(--radius,0);background:var(--paper2);padding:14px 16px}
+.ft-metric span,.ft-metric strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ft-metric span{font-size:14px;color:var(--muted)}
+.ft-metric strong{font-size:26px;font-variant-numeric:tabular-nums;letter-spacing:-.025em}
+.ft-metric svg{display:block;width:100%;height:34px;margin-top:10px;overflow:visible}
+)CSS";
     if (s.deep_theme == DeepTheme::PaperInk) append_paper_ink_css();
     if (s.deep_theme == DeepTheme::SignalGeometry) append_signal_geometry_css(c, s);
     c.out += s.web_css;
@@ -14221,7 +14530,8 @@ static void append_client_script() {
   }
   function restoreActive(snapshot) {
     if (!snapshot) return;
-    const el = document.querySelector(`[name="${cssName(snapshot.name)}"]`);
+    const value = snapshot.name === "_ftht_action" ? `[value="${cssName(snapshot.value)}"]` : "";
+    const el = document.querySelector(`[name="${cssName(snapshot.name)}"]${value}`);
     if (!el) return;
     el.focus({ preventScroll: true });
     if (snapshot.selection && snapshot.selection.start !== null && "setSelectionRange" in el) {
@@ -14275,11 +14585,17 @@ static void append_client_script() {
       const theme=doc.querySelector("style#ftht-theme");
       if (theme) {
         const current=document.getElementById("ftht-theme");
-        if (current) current.replaceWith(theme); else document.head.appendChild(theme);
+        if (!current) document.head.appendChild(theme);
+        else if (current.textContent !== theme.textContent) current.replaceWith(theme);
       }
       for (const cleanup of (window.__fthtMenuCleanup || [])) cleanup();
       window.__fthtMenuCleanup = [];
+      const offsets = new Map(Array.from(shell.querySelectorAll("[data-ft-grid]"), el => [el.dataset.ftGrid,el.scrollLeft]));
       shell.innerHTML = next.innerHTML;
+      for (const el of shell.querySelectorAll("[data-ft-grid]")) {
+        const offset = offsets.get(el.dataset.ftGrid);
+        if (offset) el.scrollLeft = offset;
+      }
       // Reinitialize only FT's own generated context-menu scripts after a patch.
       shell.querySelectorAll('script[data-ft-context]').forEach(old => {
         const script = document.createElement('script');
@@ -14420,6 +14736,9 @@ static void append_client_script() {
   document.addEventListener("click", ev => {
     const b = ev.target.closest("button");
     if (b) lastButton = b;
+    else if (!ev.defaultPrevented && !window.getSelection()?.toString()) {
+      ev.target.closest(".ft-data tbody tr")?.querySelector("button:enabled")?.click();
+    }
   });
   document.addEventListener("change", ev => schedule("change", ev.target));
   document.addEventListener("input", ev => schedule("input", ev.target));
@@ -14747,6 +15066,87 @@ void set_command_handler(CommandHandler handler) {
 void set_status(int code, const char* text) {
     internal::ctx().status_code = code;
     internal::ctx().status_text = text ? text : "";
+}
+
+bool data_table(const char* label, const std::vector<std::string>& headers,
+                const ftui::TableRows& rows, ftui::TableState& state, const ftui::TableOptions& opts) {
+    using namespace internal;
+    using namespace ftui::table_detail;
+    const int cols=columns(rows,(int)headers.size()), visible=std::max(1,opts.visible_rows);
+    const std::string id=widget_id(label);
+    auto header=[&](int c){return id+"_h"+std::to_string(c);};
+    auto select=[&](int i){return id+"_r"+std::to_string(i);};
+    auto control=[&](const std::string& action,const std::string& content,bool disabled=false) {
+        return "<button type=\"submit\" name=\"_ftht_action\" value=\""+action+"\""+
+               (disabled?" disabled":disabled_attr())+">"+escape_html(content)+"</button>";
+    };
+    // Process the action before writing any markup, including aria-sort and the pager.
+    bool changed=false;
+    if (opts.headers && opts.sortable) {
+        for (int c=0;c<cols;++c) if (action_matches(header(c))) {
+            toggle(state,c); changed=true; break;
+        }
+    }
+    auto view=prepare(rows,cols,state,opts);
+    int last=std::max(0,view.count-1)/visible*visible;
+    state.first_row=std::clamp(state.first_row,0,last);
+    if (action_matches(id+"_prev")) state.first_row=std::max(0,state.first_row-visible);
+    if (action_matches(id+"_next")) state.first_row+=std::min(last-state.first_row,visible);
+    int end=state.first_row+std::min(visible,view.count-state.first_row);
+    for (int i=state.first_row;i<end;++i) if (action_matches(select(view[i]))) {
+        changed=state.selected_row!=view[i]; state.selected_row=view[i]; break;
+    }
+    auto& out=ctx().out;
+    auto title=escape_html(visible_label(label));
+    out+="<div class=\"ft-data\"><div class=\"ft-grid-scroll\" data-ft-grid=\""+id+"\"><table>";
+    if (!title.empty()) out+="<caption>"+title+"</caption>";
+    if (opts.headers && cols) {
+        out+="<thead><tr>";
+        for (int c=0;c<cols;++c) {
+            bool sorted=state.sort_column==c;
+            std::string name=c<(int)headers.size()?headers[c]:"";
+            out+="<th scope=\"col\"";
+            if (sorted) out+=state.descending?" aria-sort=\"descending\"":" aria-sort=\"ascending\"";
+            out+=">";
+            out+=opts.sortable?control(header(c),name):escape_html(name);
+            out+="</th>";
+        }
+        out+="</tr></thead>";
+    }
+    out+="<tbody>";
+    if (!view.count || !cols) {
+        out+="<tr><td colspan=\""+std::to_string(std::max(1,cols))+"\">";
+        out+=opts.filter.empty()?"No rows":"No matches";
+        out+="</td></tr>";
+    }
+    for (int i=state.first_row;cols && i<end;++i) {
+        int source=view[i];
+        bool selected=source==state.selected_row;
+        out+=selected?"<tr aria-current=\"true\">":opts.striped && i%2?"<tr class=\"stripe\">":"<tr>";
+        for (int c=0;c<cols;++c) {
+            auto value=cell(rows[source],c);
+            out+="<td>";
+            if (opts.marker && c<(int)rows[source].size()) {
+                auto mark=opts.marker(source,c);
+                if (mark!=ftui::DataColor::Plain) {
+                    const char* role=mark==ftui::DataColor::Success?"success":mark==ftui::DataColor::Warning?"warning":"accent";
+                    out+="<i aria-hidden=\"true\" style=\"background:var(--"+std::string(role)+")\"></i>";
+                }
+            }
+            if (c==0) out+=control(select(source),value.empty()?"#"+std::to_string(source+1):std::string(value));
+            else out+=escape_html(value);
+            out+="</td>";
+        }
+        out+="</tr>";
+    }
+    out+="</tbody></table></div>";
+    if (last && cols) {
+        out+="<div class=\"ft-pager\">"+control(id+"_prev","Previous",state.first_row==0);
+        out+="<span>"+std::to_string(state.first_row+1)+"–"+std::to_string(end)+" / "+std::to_string(view.count)+"</span>";
+        out+=control(id+"_next","Next",state.first_row==last)+"</div>";
+    }
+    out+="</div>";
+    return changed;
 }
 
 void html(const char* markup) {
@@ -16497,6 +16897,7 @@ using ContextMenuItem = ftui::ContextMenuItem;
 using ContextMenuOptions = ftui::ContextMenuOptions;
 using ContextMenuScope = ftui::ContextMenuScope;
 using ContextMenuRegion = ftui::ContextMenuRegion;
+using DataColor = ftui::DataColor;
 using TableOptions = ftui::TableOptions;
 using TableState = ftui::TableState;
 using TableRows = ftui::TableRows;
@@ -16636,68 +17037,8 @@ on(document,'keydown',e=>{if(e.key==='Escape'&&!p.hidden)close(true);});on(windo
 inline bool table(const char* label, const std::vector<std::string>& headers,
                   const TableRows& rows, TableState& state, const TableOptions& options = {}) {
     if (detail::render_mode()==Mode::Gui) return ftui::table(label,headers,rows,state,options);
-    int columns=(int)headers.size();
-    for (const auto& r:rows) columns=std::max(columns,(int)r.size());
-    if (state.selected_row < -1 || state.selected_row >= (int)rows.size()) state.selected_row = -1;
-    if (state.sort_column < -1 || state.sort_column >= columns) state.sort_column = -1;
-    int visible=std::max(1,options.visible_rows), max_first=std::max(0,(int)rows.size()-visible);
-    state.first_row=std::max(0,std::min(max_first,state.first_row));
-    bool changed=false, web=detail::render_mode()==Mode::Web;
-    std::string id=label?label:"table";
-    text(id.c_str());
-    if (!columns) { text("(empty table)"); return false; }
-    if (web) html("<div style=\"overflow:auto\"><table style=\"width:100%;border-collapse:collapse\">");
-    auto cells=[&](const std::function<void()>& fn) { if(web) fn(); else row(columns,fn); };
-    if (options.headers) {
-        if (web) html("<thead><tr>");
-        cells([&] {
-            for (int c=0;c<columns;++c) {
-                if (web) html((std::string("<th scope=\"col\" aria-sort=\"")+(state.sort_column==c?(state.descending?"descending":"ascending"):"none")+"\">").c_str());
-                std::string name=c<(int)headers.size()?headers[c]:"";
-                if (!web && state.sort_column==c) name+=state.descending?" (descending)":" (ascending)";
-                if (options.sortable) {
-                    name+="##"+id+":header:"+std::to_string(c);
-                    if (button(name.c_str())) {
-                        state.descending=state.sort_column==c?!state.descending:false;
-                        state.sort_column=c; changed=true;
-                    }
-                } else text(name.c_str());
-                if (web && state.sort_column==c) html((std::string("<svg aria-hidden=\"true\" width=\"12\" height=\"12\" viewBox=\"0 0 12 12\"><path fill=\"currentColor\" d=\"")+(state.descending?"M1 3L6 9L11 3Z":"M1 9L6 3L11 9Z")+"\"/></svg>").c_str());
-                if (web) html("</th>");
-            }
-        });
-        if (web) html("</tr></thead>");
-    }
-    auto order=ftui::table_order(rows,columns,state);
-    if (web) html("<tbody>");
-    for (int v=0;v<visible && state.first_row+v<(int)order.size();++v) {
-        int source=order[state.first_row+v];
-        if (web) html((std::string("<tr")+(options.striped&&v%2?" style=\"background:rgba(127,127,127,.12)\"":"")+">").c_str());
-        cells([&] {
-            for (int c=0;c<columns;++c) {
-                if(web) html("<td>");
-                std::string value=c<(int)rows[source].size()?rows[source][c]:"";
-                if(c==0) {
-                    value+="##"+id+":row:"+std::to_string(source);
-                    if(ft::button(value.c_str(),state.selected_row==source?ColorRole::Accent:ColorRole::Button)) { changed|=state.selected_row!=source; state.selected_row=source; }
-                } else text(value.c_str());
-                if(web) html("</td>");
-            }
-        });
-        if(web) html("</tr>");
-    }
-    if(web) html("</tbody></table></div>");
-    if(rows.size()>(size_t)visible) row(2,[&] {
-        bool first=state.first_row==0;
-        if(first) begin_disabled();
-        if(button(("Previous##"+id).c_str())) state.first_row=std::max(0,state.first_row-visible);
-        if(first) end_disabled();
-        bool last=state.first_row>=max_first;
-        if(last) begin_disabled();
-        if(button(("Next##"+id).c_str())) state.first_row=std::min(max_first,state.first_row+visible);
-        if(last) end_disabled();
-    });
-    return changed;
+    if (detail::render_mode()==Mode::Web) return ftht::data_table(label,headers,rows,state,options);
+    return ftti::data_table(label?label:"##table",headers,rows,state,options);
 }
 
 struct ClipboardViewState { std::string text; bool loaded = false; };
@@ -16745,6 +17086,102 @@ using ftui::waveform;
 inline bool canvas(const char* id,float height,const CanvasDraw& draw){return detail::render_mode()==Mode::Gui&&ftui::canvas(id,height,draw);}
 inline bool paint(const CanvasDraw& draw){return detail::render_mode()==Mode::Gui&&ftui::paint(draw);}
 inline FrameInput frame_input(){return detail::render_mode()==Mode::Gui?ftui::frame_input():FrameInput{};}
+inline void heading(const char* label) {
+    if (!label) label="";
+    if (detail::render_mode()==Mode::Web) {
+        html(("<h2 style=\"margin:0;font-size:1.35em\">"+detail::escape_markup(label)+"</h2>").c_str());
+    } else if (detail::render_mode()==Mode::Gui) {
+        const auto& s=ftui::get_style();
+        ftui::canvas(label,s.font_size*2,[&](Canvas& c,Rect r,const FrameInput&){
+            TextStyle font{s.font_size*1.35f,true};
+            if (!s.font_family.empty()) font.family=s.font_family.c_str();
+            c.text(label,r,s.text,font);
+        });
+    } else text(label);
+}
+
+namespace detail {
+// Keep rendering and HTML size bounded. Each bucket emits its extrema in
+// chronological order so short spikes survive even in long time series.
+inline std::vector<float> trend(const std::vector<float>& samples,size_t buckets) {
+    std::vector<float> points;
+    if (samples.empty() || !buckets) return points;
+    size_t width=1+(samples.size()-1)/buckets;
+    points.reserve(std::min(samples.size(),buckets*2));
+    for (size_t i=0;i<samples.size();i+=width) {
+        size_t end=std::min(i+width,samples.size()), lo=end, hi=end;
+        for (size_t j=i;j<end;++j) if (std::isfinite(samples[j])) {
+            if (lo==end || samples[j]<samples[lo]) lo=j;
+            if (hi==end || samples[j]>samples[hi]) hi=j;
+        }
+        if (lo==end) continue;
+        points.push_back(samples[std::min(lo,hi)]);
+        if (lo!=hi) points.push_back(samples[std::max(lo,hi)]);
+    }
+    if (!points.empty()) {
+        auto range=std::minmax_element(points.begin(),points.end());
+        double low=*range.first, span=double(*range.second)-low;
+        for (float& value:points) value=span>0?float((value-low)/span):.5f;
+    }
+    return points;
+}
+} // namespace detail
+
+// Supply a formatted value so units, precision and localization remain app-owned.
+inline void metric(const char* label, const char* value, const std::vector<float>& history={},
+                   DataColor tint=DataColor::Accent) {
+    if (!label) label="";
+    if (!value) value="";
+    auto mode=detail::render_mode();
+    auto points=detail::trend(history,mode==Mode::Tui?10:100);
+    if (mode==Mode::Tui) {
+        std::string line=std::string(label)+"  "+value+"  ";
+        for (float p:points) line+="._-=+*#%"[int(p*7+.5f)];
+        text(line.c_str());
+        return;
+    }
+    if (mode==Mode::Web) {
+        std::string out="<div class=\"ft-metric\"><span>"+detail::escape_markup(label)+
+                        "</span><strong>"+detail::escape_markup(value)+"</strong>";
+        if (!points.empty()) {
+            const char* color=tint==DataColor::Success?"success":tint==DataColor::Warning?"warning":tint==DataColor::Plain?"ink":"accent";
+            out+="<svg aria-hidden=\"true\" viewBox=\"0 0 300 34\" preserveAspectRatio=\"none\">";
+            out+="<polyline fill=\"none\" stroke=\"var(--"+std::string(color)+
+                 ")\" stroke-width=\"2\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\" points=\"";
+            if (points.size()==1) out+="0,17 ";
+            for (size_t i=0;i<points.size();++i) {
+                size_t x=points.size()==1?300:i*300/(points.size()-1);
+                out+=std::to_string(x)+","+std::to_string(32-int(30*points[i]+.5f))+" ";
+            }
+            out+="\"/></svg>";
+        }
+        html((out+"</div>").c_str());
+        return;
+    }
+    const auto& s=ftui::get_style();
+    Color line=tint==DataColor::Success?s.success:tint==DataColor::Warning?s.warning:tint==DataColor::Plain?s.text:s.accent;
+    ftui::canvas(label,26+3.4f*s.font_size+(points.empty()?0:44),[&](Canvas& c,Rect r,const FrameInput&){
+        r={r.x+1,r.y+1,r.w-2,r.h-2};
+        c.fill(r,s.panel,s.rounding);
+        c.stroke(r,s.border,s.border_width,s.rounding);
+        float x=r.x+16,w=r.w-32;
+        if (w<=0) return;
+        TextStyle small{s.font_size*.9f}, big{s.font_size*1.6f,true};
+        if (!s.font_family.empty()) small.family=big.family=s.font_family.c_str();
+        c.text(label,{x,r.y+12,w,s.font_size*1.3f},s.text_dim,small);
+        c.text(value,{x,r.y+12+1.3f*s.font_size,w,s.font_size*2.1f},s.text,big);
+        if (points.empty()) return;
+        float y=r.y+r.h-16;
+        if (points.size()==1) c.line(x,y-15,x+w,y-15,line,2);
+        else {
+            float step=w/(points.size()-1);
+            for (size_t i=1;i<points.size();++i)
+                c.line(x+(i-1)*step,y-30*points[i-1],x+i*step,y-30*points[i],line,2);
+        }
+        c.circle(x+w,y-30*points.back(),3,line);
+    });
+}
+
 inline GraphicsInfo graphics_info(){return detail::render_mode()==Mode::Gui?ftui::graphics_info():GraphicsInfo{};}
 inline int result_list(const char* id,const std::vector<ResultRow>& rows,ResultListState& state,const ResultListOptions& options={}){
     if(detail::render_mode()==Mode::Gui){

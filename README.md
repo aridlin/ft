@@ -13,6 +13,22 @@ syntax as the primary API and routes the same app code to three backends:
 The intended application API is `ft::`. The original backend namespaces are
 still included as escape hatches when a program deliberately wants one backend.
 
+## Build a dashboard
+
+The [build monitor](examples/ft_builds.cpp) uses sample data to show trend charts,
+search, numeric sorting and status markers. It runs in a window, in a terminal
+or in a browser at `http://127.0.0.1:18765`.
+
+```sh
+mkdir -p build
+c++ -O2 -std=c++17 examples/ft_builds.cpp -o build/ft_builds $(pkg-config --cflags --libs cairo x11) -pthread
+build/ft_builds --gui
+# Or use --tui or --web
+```
+
+See the [widget guide](docs/widgets.md#headings-and-metrics) for examples and
+the [API reference](docs/api.md) for signatures.
+
 ## Launcher graphics and desktop overlays
 
 FT now includes custom canvases, rich result rows with dimmed preview rows,
@@ -737,6 +753,7 @@ Rules of thumb:
 
 | Source | Built binary | API used | Notes |
 | --- | --- | --- | --- |
+| `examples/ft_builds.cpp` | `build/ft_builds` | `ft::` | Build monitor with metrics and a searchable table |
 | `examples/ft_combined_smoke.cpp` | `build/ft_combined_smoke` | `ft::` | Small combined smoke app |
 | `examples/ftht/http_showcase.cpp` | `build/ftht/http_showcase` | `ft::` | FTHT demo migrated to combined launcher |
 | `examples/ftht/device_panel.cpp` | `build/ftht/device_panel` | `ft::` | Device panel, web handoff button |
@@ -909,8 +926,7 @@ GUI menus appear at full size and opacity on the opening frame, briefly expand
 by 2.5%, then settle over 120 ms. Hover feedback and click targets stay immediate
 and stable during the pulse. Set `menu.animation_seconds = 0` or `menu.overshoot = 0`
 to disable it; native disabled effects and browser reduced-motion settings also
-suppress animation. Check marks and table sort arrows are drawn graphics (SVG in
-web mode). Terminal toggles use explicit on/off text and selection uses color.
+suppress animation. Check marks and table sort arrows are drawn graphics. Terminal toggles use explicit on/off text and selection uses color.
 
 The default scope attaches to the preceding widget. To attach to any custom
 region, or provide actions anywhere in the window, set a scope:
@@ -947,15 +963,15 @@ ft::table("People", {"Name", "Status"}, records, state, options);
 // state.selected_row indexes records, not the sorted display.
 ```
 
-Click a column header to sort lexicographically; click again to reverse. Equal
-values retain input order. Short rows have empty cells; extra cells get unnamed
-columns. Options can hide headers or disable sorting and alternating row shading.
-GUI tables have fixed headers, clipped equal-width columns, wheel scrolling and
-Up/Down selection. Web and terminal tables use Previous/Next pagination and select
-rows through the first cell. The return value reports a selection or sort change.
-`TableState::first_row` is the first displayed row in sorted order. Keep separate
-state for each table; if your application inserts/reorders records, update its
-selection to match the new source indices. Sorting is textual, including numbers.
+Sorting defaults to stable string comparison. Set `options.numeric_columns = {2}`
+to sort a third column by number. Assign `options.filter` to search across
+all cells. After rendering, `state.matching_rows` includes all matching records
+and `state.selected_row` still indexes the source. Keep a separate state for
+each table so unchanged frames can reuse the previous sort.
+
+Click a header in GUI or web mode to sort or reverse it. In a focused terminal
+grid, use Left and Right to choose a sort column and Enter to reverse the order.
+The [table guide](docs/widgets.md#tables) covers navigation and cell markers.
 
 ```cpp
 ft::set_clipboard_text("int main() { return 0; }"); // reports write success

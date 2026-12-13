@@ -22,3 +22,5 @@ done
 "$cxx" examples/ft_data_widgets.cpp -o build/ft_data_widgets $cxxflags $ftui_libs -pthread
 
 "$cxx" examples/ft_graphics.cpp -o build/ft_graphics $cxxflags $ftui_libs -pthread
+
+"$cxx" examples/ft_builds.cpp -o build/ft_builds $cxxflags $ftui_libs -pthread

@@ -62,6 +62,10 @@ void set_next_color(ColorRole role, Color color);
 [Behavior and examples](widgets.md)
 
 ```cpp
+void heading(const char* label);
+enum class DataColor { Plain, Accent, Success, Warning };
+void metric(const char* label, const char* value, const std::vector<float>& history = {},
+            DataColor tint = DataColor::Accent);
 void text(const char* label);
 void text_wrapped(const char* value);
 void separator();
@@ -402,6 +406,9 @@ struct TableOptions {
     bool headers = true;
     bool striped = true;
     bool sortable = true;
+    std::string filter;
+    std::function<DataColor(int source_row, int column)> marker;
+    std::vector<int> numeric_columns;
 };
 ```
 
@@ -413,6 +420,8 @@ struct TableState {
     int sort_column = -1;
     bool descending = false;
     int first_row = 0;
+    int matching_rows = 0;
+    // Private implementation details omitted. Retain the state between frames.
 };
 ```
 

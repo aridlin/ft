@@ -125,6 +125,17 @@ int main(int argc, char** argv) {
     g_ctx.cursor_x=0; g_ctx.cursor_y=0;
     ftui::table("Table",{"Name","Value"},data,state,opts);
     assert(state.first_row==2 && g_input.wheel_y==0);
+    for (int step=0;step<4;++step) {
+        g_input={};
+        if (step==0) g_input.key_home=true;
+        if (step==1) g_input.key_page_down=true;
+        if (step==2) g_input.key_end=true;
+        if (step==3) g_input.key_page_up=true;
+        g_ctx.cursor_x=0; g_ctx.cursor_y=0;
+        assert(ftui::table("Table",{"Name","Value"},data,state,opts));
+        const int expected[]={0,2,3,1};
+        assert(state.selected_row==expected[step]);
+    }
     // A window menu works without a preceding widget and escapes content bounds.
     g_input={}; g_dropdown_overlay={}; g_dropdown_overlay_prev={}; g_dropdown_open_id=0;
     g_platform.width=640; g_platform.height=480;

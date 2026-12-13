@@ -12,7 +12,7 @@ import markdown
 ROOT = Path(__file__).resolve().parent
 PAGES = [
     ('Start here', [('index', 'Overview'), ('learn', 'Your first interface'), ('getting-started', 'Install & build')]),
-    ('Guides', [('lifecycle', 'Lifecycle & state'), ('widgets', 'Widgets'), ('layout-and-style', 'Layout & style'), ('web', 'Web integration')]),
+    ('Guides', [('lifecycle', 'Lifecycle & state'), ('widgets', 'Widgets'), ('layout-and-style', 'Layout & style'), ('deep-themes', 'Deep themes'), ('graphics', 'Graphics'), ('web', 'Web integration')]),
     ('Reference', [('api', 'API reference'), ('configuration', 'Configuration'), ('backends', 'Backend behavior'), ('examples-and-troubleshooting', 'Examples & troubleshooting'), ('contributing', 'Maintaining the docs')]),
 ]
 

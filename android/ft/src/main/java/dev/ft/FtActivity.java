@@ -3,7 +3,7 @@ package dev.ft;
 import android.app.Activity;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.*;
 import android.os.Bundle;
 import android.text.*;
 import android.view.*;
@@ -16,18 +16,31 @@ public abstract class FtActivity extends Activity {
     private static final int HEADING=0, TEXT=1, CHECK=2, SLIDER=3, BUTTON=4,
             FIELD=5, DIVIDER=6, PROGRESS=7, TOAST=8;
     private static final int BG=0xff12161f, PANEL=0xff1c2330, INK=0xfff1f5fc,
-            MUTED=0xffacb9ce, ACCENT=0xff80baff;
+            MUTED=0xffacb9ce, ACCENT=0xff80baff, BORDER=0xff3c495e,
+            INPUT=0xff151b26, BUTTON_FACE=0xff283346;
     private LinearLayout column;
     private boolean binding;
     private int index;
     private native void drawNative(byte[] action,float amount,byte[] value);
 
     private int dp(int n) { return Math.round(n*getResources().getDisplayMetrics().density); }
-    private GradientDrawable surface(int color) {
+    private GradientDrawable surface(int fill,int edge) {
         GradientDrawable bg=new GradientDrawable();
-        bg.setColor(color);
-        bg.setCornerRadius(dp(12));
+        bg.setColor(fill);
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1),edge);
         return bg;
+    }
+    private Drawable control(boolean field) {
+        StateListDrawable faces=new StateListDrawable();
+        faces.addState(new int[]{android.R.attr.state_pressed},
+                surface(field?INPUT:0xff3b5273,ACCENT));
+        faces.addState(new int[]{android.R.attr.state_focused},
+                surface(field?INPUT:0xff33455f,ACCENT));
+        faces.addState(new int[]{android.R.attr.state_hovered},
+                surface(field?PANEL:0xff33455f,0xff60738e));
+        faces.addState(new int[]{},surface(field?INPUT:BUTTON_FACE,BORDER));
+        return field?faces:new RippleDrawable(ColorStateList.valueOf(0x2880baff),faces,null);
     }
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -41,7 +54,7 @@ public abstract class FtActivity extends Activity {
         column=new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setFocusableInTouchMode(true);
-        column.setPadding(dp(20),dp(10),dp(20),dp(24));
+        column.setPadding(dp(16),dp(8),dp(16),dp(24));
         FrameLayout center=new FrameLayout(this);
         center.addView(column,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER_HORIZONTAL));
         center.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
@@ -77,7 +90,8 @@ public abstract class FtActivity extends Activity {
         final String key;
         TextView caption;
         EditText edit;
-        Switch toggle;
+        CheckBox toggle;
+        TextView readout;
         ProgressBar bar;
         Row(int type,String id) {
             super(FtActivity.this);
@@ -85,32 +99,32 @@ public abstract class FtActivity extends Activity {
             setOrientation(VERTICAL);
             setGravity(Gravity.CENTER_VERTICAL);
             setMinimumHeight(dp(48));
-            int pad=dp(16);
+            int pad=dp(12);
             switch (kind) {
                 case HEADING:
-                    caption=label(28,INK,true);
+                    caption=label(23,INK,true);
                     if (android.os.Build.VERSION.SDK_INT>=28) caption.setAccessibilityHeading(true);
                     addView(caption);break;
                 case TEXT:
-                    caption=label(16,MUTED,false);addView(caption);break;
+                    setMinimumHeight(dp(24));caption=label(15,INK,false);addView(caption);break;
                 case DIVIDER:
-                    setMinimumHeight(dp(1));setBackgroundColor(0xff3c495e);break;
+                    setMinimumHeight(dp(1));setBackgroundColor(BORDER);break;
                 case CHECK:
-                    toggle=new Switch(getContext());
-                    toggle.setTextColor(INK);toggle.setTextSize(16);
-                    toggle.setPadding(pad,0,pad,0);
-                    toggle.setMinimumHeight(dp(56));
-                    toggle.setBackground(surface(PANEL));
-                    toggle.setThumbTintList(new ColorStateList(new int[][]{{android.R.attr.state_checked},{}},new int[]{ACCENT,MUTED}));
+                    toggle=new CheckBox(getContext());
+                    toggle.setButtonTintList(null);
+                    toggle.setButtonDrawable(R.drawable.ft_check);
+                    toggle.setTextColor(INK);toggle.setTextSize(15);
+                    toggle.setPaddingRelative(dp(10),0,0,0);
+                    toggle.setMinimumHeight(dp(48));
                     toggle.setOnCheckedChangeListener((v,on)->render(key,on?1:0,null));
                     addView(toggle,-1,-2);break;
                 case FIELD:
                     caption=label(14,MUTED,true);addView(caption);
                     edit=new EditText(getContext());
-                    edit.setSingleLine(true);edit.setTextSize(20);
-                    edit.setTextColor(INK);edit.setMinHeight(dp(52));
+                    edit.setSingleLine(true);edit.setTextSize(17);
+                    edit.setTextColor(INK);edit.setMinHeight(dp(48));
                     edit.setPadding(pad,0,pad,0);
-                    edit.setBackground(surface(PANEL));
+                    edit.setBackground(control(true));
                     edit.setId(View.generateViewId());
                     caption.setLabelFor(edit.getId());
                     edit.addTextChangedListener(new TextWatcher() {
@@ -125,11 +139,10 @@ public abstract class FtActivity extends Activity {
                     addView(edit,ep);break;
                 case BUTTON:
                     Button action=new Button(getContext());
-                    caption=action;action.setAllCaps(false);action.setTextSize(16);
-                    action.setMinHeight(dp(54));
-                    action.setTextColor(BG);action.setTypeface(Typeface.DEFAULT_BOLD);
-                    action.setBackground(new android.graphics.drawable.RippleDrawable(
-                            ColorStateList.valueOf(0x33000000),surface(ACCENT),null));
+                    caption=action;action.setAllCaps(false);action.setTextSize(15);
+                    action.setMinHeight(dp(48));action.setStateListAnimator(null);
+                    action.setTextColor(INK);action.setTypeface(Typeface.DEFAULT_BOLD);
+                    action.setBackground(control(false));
                     action.setOnClickListener(v->{
                         render(key,0,null);
                         // A button can change state used by an earlier field.
@@ -138,12 +151,24 @@ public abstract class FtActivity extends Activity {
                     addView(action,-1,-2);break;
                 case SLIDER:
                 case PROGRESS:
-                    setBackground(surface(PANEL));setPadding(pad,dp(12),pad,dp(6));
-                    caption=label(15,INK,true);addView(caption);
+                    LinearLayout header=new LinearLayout(getContext());
+                    header.setGravity(Gravity.CENTER_VERTICAL);
+                    caption=label(14,MUTED,true);
+                    header.addView(caption,new LinearLayout.LayoutParams(0,-2,1));
+                    addView(header,-1,-2);
                     if (kind==SLIDER) {
+                        readout=label(14,INK,true);
+                        readout.setBackground(surface(INPUT,BORDER));
+                        readout.setPadding(dp(9),dp(3),dp(9),dp(3));
+                        header.addView(readout);
                         SeekBar seek=new SeekBar(getContext());
                         seek.setMinimumHeight(dp(48));
-                        seek.setThumbTintList(ColorStateList.valueOf(ACCENT));
+                        seek.setThumbTintList(null);
+                        GradientDrawable thumb=surface(INK,ACCENT);
+                        thumb.setShape(GradientDrawable.OVAL);
+                        thumb.setSize(dp(18),dp(18));thumb.setStroke(dp(3),ACCENT);
+                        seek.setThumb(thumb);seek.setThumbOffset(dp(9));
+                        seek.setPadding(dp(10),0,dp(10),0);
                         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                             public void onStartTrackingTouch(SeekBar s) {}
                             public void onStopTrackingTouch(SeekBar s) {}
@@ -153,6 +178,7 @@ public abstract class FtActivity extends Activity {
                         });
                         bar=seek;
                     } else bar=new ProgressBar(getContext(),null,android.R.attr.progressBarStyleHorizontal);
+                    bar.setProgressBackgroundTintList(ColorStateList.valueOf(BORDER));
                     bar.setMax(1000);bar.setProgressTintList(ColorStateList.valueOf(ACCENT));
                     addView(bar,-1,-2);break;
             }
@@ -160,16 +186,14 @@ public abstract class FtActivity extends Activity {
         void bind(String name,float position,String data,boolean enabled) {
             setAlpha(enabled?1:.5f);
             for (int i=0;i<getChildCount();i++) getChildAt(i).setEnabled(enabled);
-            if (caption!=null) {
-                String title=kind==SLIDER?name+"    "+data:name;
-                if (!title.contentEquals(caption.getText())) caption.setText(title);
-            }
+            if (caption!=null && !name.contentEquals(caption.getText())) caption.setText(name);
+            if (readout!=null && !data.contentEquals(readout.getText())) readout.setText(data);
             if (toggle!=null) {
-                toggle.setText(name);
+                if (!name.contentEquals(toggle.getText())) toggle.setText(name);
                 toggle.setChecked(position!=0);
             }
             if (bar!=null) {
-                bar.setContentDescription(name);
+                bar.setContentDescription(kind==SLIDER?name+" "+data:name);
                 bar.setProgress(Math.round(position*1000));
             }
             if (edit!=null) {
@@ -195,7 +219,7 @@ public abstract class FtActivity extends Activity {
             if (row!=null) column.removeViewAt(index);
             row=new Row(kind,id);
             LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,-2);
-            params.topMargin=dp(12);
+            params.topMargin=dp(kind==CHECK?0:kind==SLIDER?16:8);
             column.addView(row,index,params);
         }
         index++;

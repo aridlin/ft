@@ -58,6 +58,8 @@ app. Static values survive rotation within the process but reset on process deat
 ## Scope
 
 This preview uses a single, vertically scrolling column capped at 600 dp.
+Its defaults follow desktop FT with outlined inputs, square checkboxes, neutral
+buttons and a separate slider value. Interactive rows retain 48 dp touch targets.
 It supports heading, text, wrapped text, separator, checkbox, slider_float,
 button, single-line input (default or CharsDecimal), progress_bar, disabled
 scopes and toast_success. Android supplies the keyboard, native selection,

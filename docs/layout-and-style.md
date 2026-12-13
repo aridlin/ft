@@ -40,7 +40,8 @@ ft::set_style(style);
 ```
 
 The standard native theme emphasizes the opening line of `text()` when it
-fits as a title. Set `style.auto_heading = false` and call `set_style(style)`
+fits as a title. Declare `side_menu_drawer()` before this line to keep the menu
+button and title together above scrolling content when space permits. Set `style.auto_heading = false` and call `set_style(style)`
 to keep regular text throughout. This leaves rows, modals, explicitly sized
 items, deep themes and custom painters alone. Wrapped text uses the actual
 column width and breaks at word boundaries where possible.

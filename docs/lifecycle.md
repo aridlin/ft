@@ -27,6 +27,31 @@ The implementations use shared backend state. Treat UI calls as belonging to one
 
 `request_redraw()` wakes local backends; it does not push a new page to browsers. `set_fps_limit()` affects local pacing, while web refresh uses client polling. See [web integration](web.md).
 
+## Native input and motion
+
+Native controls use system pointers for text, buttons and sliders. Drag across a
+single-line field to select text. Tab and Shift+Tab skip disabled controls and
+scroll focused items into view. Arrow keys move the selection in tabs and lists.
+Scrolling a `listbox()` with the wheel keeps its selection intact.
+
+Buttons show the pressed state on pointer down and activate on release inside
+the control. FT delivers queued press and release events in order. Keep widget
+IDs stable across those frames. For custom drawing, use `frame_input()` for
+input and `request_redraw()` while animating.
+
+Built-in motion settles automatically. Set `Config::enable_effects = false` for
+instant control transitions and scrolling. A focused text caret wakes the idle
+loop every half second. Its blink rate is independent of the frame limit.
+The X11 integration test exercises mouse event ordering and idle wakeups.
+
+```sh
+mkdir -p build
+c++ -std=c++17 tests/native_interaction.cpp -o build/native_interaction $(pkg-config --cflags --libs cairo x11) -pthread
+./build/native_interaction
+xvfb-run -a ./build/native_interaction --gui
+FTUI_GPU=0 xvfb-run -a ./build/native_interaction --gui
+```
+
 ## State and identity
 
 Widget state such as buffers, checked values, selected indices, and `TableState` belongs to the caller. Initialize it outside the frame loop. C-string buffers must be writable, NUL-terminated, and accompanied by their full capacity in bytes, including room for the terminator. Keep configuration string storage alive for the application's lifetime: `Config` stores pointers, not owning strings.

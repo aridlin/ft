@@ -749,6 +749,7 @@ void waveform(Canvas& canvas,Rect bounds,const float* samples,int count,Color co
 
 #ifdef FTUI_IMPLEMENTATION
 
+#include <chrono>
 #if defined(_WIN32) && !defined(FTUI_DISABLE_EFFECTS)
 #define FTUI_WINDOWS_EFFECTS 1
 #else
@@ -802,6 +803,7 @@ void waveform(Canvas& canvas,Rect bounds,const float* samples,int count,Color co
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
 #include <X11/Xresource.h>
+#include <X11/cursorfont.h>
 #ifdef InputFocus
 #undef InputFocus
 #endif
@@ -923,7 +925,14 @@ struct RowContext {
     float row_height = 0;
 };
 
+enum class PointerShape { Arrow, Text, Hand, Horizontal };
 struct UIContext {
+    PointerShape pointer=PointerShape::Arrow;
+    bool reveal_focus=false, pointer_clipped=false;
+    float* panel_target=nullptr;
+    float header_bottom=0;
+    int caret_owner=0;
+    long long caret_start=0, caret_deadline=0;
     bool first_item = true;
     int  hot_id = 0, active_id = 0, focused_input_id = 0, focused_widget_id = 0, frame_index = 0;
     Rect content_region = {};
@@ -966,6 +975,7 @@ struct FrameContentFx {
 
 struct ScrollSlot {
     int   key = 0;
+    int   last_selected = -1;
     float current = 0;
     float target = 0;
     float content = 0;
@@ -1363,11 +1373,38 @@ static float ease_smooth(float t) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-static float step_anim(float value, float target, float dt, float sharpness) {
-    if (dt <= 0.0f) return target;
-    float a = 1.0f - expf(-sharpness * dt);
-    float out = value + (target - value) * a;
-    if (fabsf(out - target) < 0.001f) return target;
+// Sleep between caret changes. Animation timing must not include time spent
+// waiting for the first input after a long idle period.
+static long long clock_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+static int caret_wait_ms() {
+    if (!g_ctx.caret_deadline) return -1;
+    return int(std::max(0LL,g_ctx.caret_deadline-clock_ms()));
+}
+static bool caret_visible(int id) {
+    auto now=clock_ms();
+    if (g_ctx.caret_owner!=id || g_input.mouse_pressed || g_input.text_input_count ||
+        g_input.key_backspace || g_input.key_enter || g_input.key_left || g_input.key_right ||
+        g_input.key_up || g_input.key_down || g_input.key_home || g_input.key_end || g_input.key_ctrl_v) {
+        g_ctx.caret_owner=id;
+        g_ctx.caret_start=now;
+    }
+    long long phase=(now-g_ctx.caret_start)%1000;
+    g_ctx.caret_deadline=now+500-phase%500;
+    return phase<500;
+}
+static float animation_delta(float dt) {
+    return dt>.1f ? 1.f/60.f : dt;
+}
+static float step_anim(float value, float target, float dt, float sharpness, float tolerance=.001f) {
+    if (value==target || dt<=0) return target;
+    float a=1.f-expf(-sharpness*animation_delta(dt));
+    float out=value+(target-value)*a;
+    if (out==value || fabsf(out-target)<tolerance) return target;
+    // Only widgets drawn this frame can request another animation frame.
+    g_redraw_requested=true;
     return out;
 }
 
@@ -1386,6 +1423,7 @@ static void reset_effect_state(bool enable_effects) {
     g_dt = 1.0f / 60.0f;
     g_scroll_target_y = g_scroll_y;
     g_ta_scroll_target_y = g_ta_scroll_y;
+    for (auto& slot:g_scroll_slots) slot={};
     memset(g_motion_slots, 0, sizeof(g_motion_slots));
     memset(g_tab_fx_slots, 0, sizeof(g_tab_fx_slots));
     g_tab_content_owner = 0;
@@ -1393,25 +1431,12 @@ static void reset_effect_state(bool enable_effects) {
     reset_draw_fx();
 }
 
-static bool effects_need_redraw() {
-    if (!effects_enabled()) return false;
-    if (fabsf(g_scroll_y - g_scroll_target_y) > 0.01f) return true;
-    if (fabsf(g_ta_scroll_y - g_ta_scroll_target_y) > 0.01f) return true;
-    for (const MotionSlot& slot : g_motion_slots) {
-        if (!slot.key) continue;
-        if ((slot.hover > 0.001f && slot.hover < 0.999f) ||
-            (slot.active > 0.001f && slot.active < 0.999f) ||
-            (slot.focus > 0.001f && slot.focus < 0.999f)) {
-            return true;
-        }
-    }
-    for (const TabFxSlot& slot : g_tab_fx_slots) {
-        if (slot.key && slot.switch_t < 1.0f) return true;
-    }
-    for (const CollapseSlot& slot : g_collapse_slots) {
-        if (slot.key && slot.progress > 0.001f && slot.progress < 0.999f) return true;
-    }
-    return false;
+static bool needs_frame() {
+    return g_redraw_requested || g_debug.show_fps || g_input.mouse_down || g_input.mouse_released ||
+           g_input.key_enter || g_input.key_space || g_input.key_escape || g_sb_dragging ||
+           (g_tooltip.requested && !g_tooltip.visible) || toasts_active() ||
+           (g_dropdown_overlay_prev.active && !g_dropdown_overlay.active) ||
+           g_scroll_y!=g_scroll_target_y;
 }
 
 static float clampf(float v, float lo, float hi) {
@@ -1450,7 +1475,7 @@ static bool widget_interaction_enabled() {
 }
 
 static void register_focusable(int id) {
-    g_ctx.tab_stops.push_back(id);
+    if (!g_disabled_depth && (!g_modal_open_id || g_inside_modal)) g_ctx.tab_stops.push_back(id);
 }
 
 static void mark_last_item(int id, Rect r, bool hovered, bool focused) {
@@ -1458,6 +1483,22 @@ static void mark_last_item(int id, Rect r, bool hovered, bool focused) {
     g_ctx.last_item_rect = r;
     g_ctx.last_item_hovered = hovered;
     g_ctx.last_item_focused = focused;
+    if (focused && g_ctx.reveal_focus && !g_inside_modal) {
+        auto view=g_ctx.content_region;
+        if (!g_ctx.panel_target && g_ctx.header_bottom>view.y) {
+            view.h-=g_ctx.header_bottom-view.y;
+            view.y=g_ctx.header_bottom;
+        }
+        float offset=r.y<view.y ? r.y-view.y : std::max(0.f,r.y+r.h-view.y-view.h);
+        if (offset!=0) {
+            if (g_ctx.panel_target) *g_ctx.panel_target+=offset;
+            else {
+                g_scroll_target_y=g_scroll_y+offset;
+                if (!effects_enabled()) g_scroll_y=g_scroll_target_y;
+            }
+            g_redraw_requested=true;
+        }
+    }
 }
 
 static ScrollSlot& scroll_slot_for(int key) {
@@ -1537,9 +1578,9 @@ static void update_motion_slot(MotionSlot& slot, bool hover_on, bool active_on, 
         slot.focus = focus_on ? 1.0f : 0.0f;
         return;
     }
-    slot.hover = step_anim(slot.hover, hover_on ? 1.0f : 0.0f, g_dt, 16.0f);
-    slot.active = step_anim(slot.active, active_on ? 1.0f : 0.0f, g_dt, 22.0f);
-    slot.focus = step_anim(slot.focus, focus_on ? 1.0f : 0.0f, g_dt, 14.0f);
+    slot.hover = step_anim(slot.hover, hover_on ? 1.0f : 0.0f, g_dt, hover_on?34.f:26.f);
+    slot.active = active_on ? 1.f : step_anim(slot.active, 0.f, g_dt, 42.f);
+    slot.focus = step_anim(slot.focus, focus_on ? 1.0f : 0.0f, g_dt, 36.f);
 }
 
 static Canvas theme_canvas();
@@ -1628,8 +1669,12 @@ static void draw_widget_chrome(Rect r, float rounding, Color fill, Color border,
         // Keep semantic fills intact. Focus gets a crisp outline even with effects off.
         Color rim=lerp_color(border,resolve_color(ColorRole::InputFocus),clamp01(focus_p+.25f*hover_p));
         rim.a=border.a;
+        if (focus_p>0 && !g_disabled_depth) {
+            Color halo=with_alpha(resolve_color(ColorRole::InputFocus),.18f*focus_p);
+            stroke_round_rect({r.x-2,r.y-2,r.w+4,r.h+4},rounding+2,2,halo);
+        }
         fill_round_rect(r,rounding,fill);
-        stroke_round_rect(r,rounding,g_style.border_width+focus_p,rim);
+        stroke_round_rect(r,rounding,g_style.border_width+.5f*focus_p,rim);
         return;
     }
     if (!effects_enabled()) {
@@ -1726,6 +1771,53 @@ static void compute_wrapped_ranges(const char* text, float max_width, bool word_
     if (out.empty()) out.push_back({0, 0});
 }
 
+static void finish_window_scroll() {
+    const auto view=g_ctx.content_region;
+    const float h=view.h, painted=g_scroll_y;
+    const float content=std::max(0.f,g_ctx.cursor_y+painted-view.y);
+    const bool visible=g_content_height>h+1;
+    if (visible && h>0) {
+        float limit=g_content_height-h;
+        Rect track={view.x+view.w+g_style.window_padding,view.y,14,h};
+        float length=std::min(h,std::max(20.f,h*h/g_content_height));
+        Rect thumb={track.x,view.y+painted/limit*(h-length),track.w,length};
+        bool hot=rect_contains(track,g_input.mouse_x,g_input.mouse_y) && widget_interaction_enabled();
+        bool on_thumb=hot && rect_contains(thumb,g_input.mouse_x,g_input.mouse_y);
+        g_scroll_target_y-=g_input.wheel_y;
+        g_input.wheel_y=0;
+        if (g_input.mouse_pressed && on_thumb) {
+            g_sb_dragging=true;
+            g_sb_drag_mouse_y=g_input.mouse_y;
+            g_sb_drag_scroll0=painted;
+        } else if (g_input.mouse_pressed && hot) {
+            g_scroll_target_y+=g_input.mouse_y<thumb.y?-h:h;
+        }
+        if (g_sb_dragging) {
+            float scale=limit/std::max(1.f,h-length);
+            g_scroll_y=g_scroll_target_y=clampf(g_sb_drag_scroll0+(g_input.mouse_y-g_sb_drag_mouse_y)*scale,0,limit);
+            if (!g_input.mouse_down) g_sb_dragging=false;
+        }
+        g_scroll_target_y=clampf(g_scroll_target_y,0,limit);
+        if (!effects_enabled()) g_scroll_y=g_scroll_target_y;
+        if (standard_controls()) {
+            auto& motion=motion_slot_for(0x7300ab19);
+            update_motion_slot(motion,hot || g_sb_dragging,g_sb_dragging,false);
+            float inset=4.f-2.f*motion.hover;
+            thumb.x+=inset;
+            thumb.w-=2*inset;
+            Color color=lerp_color(g_style.text_dim,g_style.input_focus,motion.active);
+            fill_round_rect(thumb,thumb.w*.5f,with_alpha(color,.55f+.4f*motion.hover));
+        } else {
+            draw_widget_chrome(track,6,g_style.input_bg,g_style.border,0,0,0);
+            draw_widget_chrome(thumb,6,g_sb_dragging?g_style.button_active:g_style.button_hover,
+                               g_sb_dragging?g_style.input_focus:g_style.border,on_thumb,g_sb_dragging,0);
+        }
+    } else g_sb_dragging=false;
+    // The following layout sees the new scrollbar width and scroll position.
+    if (visible!=(content>h+1) || painted!=g_scroll_y) g_redraw_requested=true;
+    g_content_height=content;
+}
+
 static void draw_tooltip_overlay() {
     if (g_tooltip.opacity <= 0.01f || g_tooltip.text.empty()) return;
 
@@ -1805,6 +1897,8 @@ static void draw_dropdown_overlay() {
                         item_hov ? ov.item_hover :
                                    Color{0.0f, 0.0f, 0.0f, 0.0f};
         if (item_bg.a > 0.0f) fill_round_rect(ir, g_style.rounding * 0.6f, maybe_disabled(item_bg));
+        if (item_sel && !ov.context_id && standard_controls())
+            fill_round_rect({ir.x+2,ir.y+7,3,ir.h-14},1.5f,maybe_disabled(resolve_color(ColorRole::Accent)));
         Color ink=maybe_disabled(enabled ? (item_sel ? ov.item_text_selected : ov.item_text) : with_alpha(ov.item_text,0.4f));
         float gutter=ov.context_id?28.0f:8.0f;
         if (!ov.checked.empty() && ov.checked[i]) {
@@ -2110,7 +2204,7 @@ static void finalize_tooltip_frame() {
             g_tooltip.calm_time = 0.0f;
         }
     }
-    g_tooltip.opacity = step_anim(g_tooltip.opacity, g_tooltip.visible ? 1.0f : 0.0f, g_dt, 10.0f);
+    g_tooltip.opacity = effects_enabled() ? step_anim(g_tooltip.opacity, g_tooltip.visible?1.f:0.f,g_dt,24.f) : float(g_tooltip.visible);
     g_tooltip.active = g_tooltip.opacity > 0.01f;
 }
 
@@ -2886,7 +2980,7 @@ static void draw_toast_overlay() {
 
     for (ToastSlot& slot : g_toasts) {
         if (!slot.active) continue;
-        slot.elapsed += g_dt;
+        slot.elapsed += slot.elapsed>0 ? g_dt : animation_delta(g_dt);
         float duration = slot.toast.duration_ms > 0 ? (float)slot.toast.duration_ms / 1000.0f : 999999.0f;
         float in_t = clamp01(slot.elapsed / 0.18f);
         float out_t = slot.elapsed > duration ? clamp01((slot.elapsed - duration) / 0.22f) : 0.0f;
@@ -3288,6 +3382,8 @@ static std::wstring utf8_to_wide(const char* u) {
 
 struct PlatformState {
     HWND hwnd = nullptr; HINSTANCE instance = nullptr;
+    bool tracking=false;
+    PointerShape pointer=PointerShape::Arrow;
     bool running = false; int width = 0, height = 0;
     HICON icon_big = nullptr;
     HICON icon_small = nullptr;
@@ -3904,9 +4000,27 @@ static void wait_frame_limit() {
     } while (elapsed < target);
 }
 
+static HCURSOR pointer_cursor() {
+    switch (g_platform.pointer) {
+        case PointerShape::Text: return LoadCursorW(nullptr,MAKEINTRESOURCEW(32513));
+        case PointerShape::Hand: return LoadCursorW(nullptr,MAKEINTRESOURCEW(32649));
+        case PointerShape::Horizontal: return LoadCursorW(nullptr,MAKEINTRESOURCEW(32644));
+        default: return LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));
+    }
+}
+static void update_pointer() {
+    if (g_platform.pointer==g_ctx.pointer) return;
+    g_platform.pointer=g_ctx.pointer;
+    POINT pt;
+    if (GetCursorPos(&pt) && WindowFromPoint(pt)==g_platform.hwnd &&
+        ScreenToClient(g_platform.hwnd,&pt) && pt.x>=0 && pt.y>=0)
+        SetCursor(pointer_cursor());
+}
+
 static void wait_for_win32_event() {
     if (!g_platform.running) return;
-    WaitMessage();
+    int timeout=caret_wait_ms();
+    MsgWaitForMultipleObjectsEx(0,nullptr,timeout<0?INFINITE:DWORD(timeout),QS_ALLINPUT,MWMO_INPUTAVAILABLE);
 }
 
 static void wake_event_loop() {
@@ -3935,7 +4049,18 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const RECT* r=(const RECT*)lp;
         SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
         return 0; }
+    case WM_SETCURSOR:
+        if (LOWORD(lp)==HTCLIENT) { SetCursor(pointer_cursor()); return TRUE; }
+        return DefWindowProcW(hwnd,msg,wp,lp);
+    case WM_MOUSELEAVE:
+        g_platform.tracking=false;
+        if (!g_input.mouse_down) g_input.mouse_x=g_input.mouse_y=-1;
+        return 0;
     case WM_MOUSEMOVE:
+        if (!g_platform.tracking) {
+            TRACKMOUSEEVENT event={sizeof(TRACKMOUSEEVENT),TME_LEAVE,hwnd,0};
+            g_platform.tracking=TrackMouseEvent(&event)!=0;
+        }
         g_input.mouse_x=GET_X_LPARAM(lp)/g_renderer.dpi_scale;
         g_input.mouse_y=GET_Y_LPARAM(lp)/g_renderer.dpi_scale; return 0;
     case WM_RBUTTONDOWN:
@@ -4041,6 +4166,7 @@ bool create_window(const Config& cfg) {
     g_window_opacity = clampf(cfg.window_opacity, 0.20f, 1.0f);
     g_scroll_y = g_scroll_target_y = 0;
     g_ta_scroll_y = g_ta_scroll_target_y = 0;
+    g_ctx={};g_input={};g_content_height=0;g_sb_dragging=false;
     reset_effect_state(cfg.enable_effects && FTUI_WINDOWS_EFFECTS);
     g_platform.instance = GetModuleHandleW(nullptr);
 
@@ -4117,6 +4243,7 @@ bool pump() {
         saw_event = true;
         if(msg.message==WM_QUIT){g_platform.running=false;return false;}
         TranslateMessage(&msg); DispatchMessageW(&msg);
+        if (g_input.mouse_pressed || g_input.mouse_released) break;
     }
     if (saw_event) g_redraw_requested = true;
     return g_platform.running;
@@ -4124,7 +4251,12 @@ bool pump() {
 
 void begin() {
     using namespace internal;
+    g_ctx.pointer=PointerShape::Arrow;
+    g_ctx.reveal_focus=g_input.key_tab || g_input.key_shift_tab || g_focus_request_id;
+    if (!g_ctx.caret_deadline) g_ctx.caret_owner=0;
+    g_ctx.caret_deadline=0;
     g_ctx.first_item=true;
+    g_ctx.header_bottom=0;g_ctx.pointer_clipped=false;
     g_ctx.hot_id=0;
     g_frame_content_fx = {};
     g_active_collapse_fx_count = 0;
@@ -4166,7 +4298,7 @@ void begin() {
     if(!nsb) { g_scroll_y=0; g_scroll_target_y=0; }
     if (effects_enabled()) {
         g_scroll_target_y=g_scroll_target_y<0?0:(g_scroll_target_y>ms?ms:g_scroll_target_y);
-        g_scroll_y = step_anim(g_scroll_y, g_scroll_target_y, g_dt, 16.0f);
+        g_scroll_y = step_anim(g_scroll_y, g_scroll_target_y, g_dt, 26.f, .08f);
     } else {
         g_scroll_target_y = g_scroll_y;
     }
@@ -4185,70 +4317,14 @@ void end() {
     using namespace internal;
     if(!g_drawing) return;
     finalize_pending_collapse_measure();
+    if (g_ctx.header_bottom>0) { pop_clip();g_ctx.pointer_clipped=false; }
     g_renderer.target->PopAxisAlignedClip();
 
     if (g_frame_content_fx.active) {
         reset_draw_fx();
     }
 
-    float new_ch=g_ctx.cursor_y+g_scroll_y-g_ctx.content_region.y;
-    if(new_ch<0)new_ch=0;
-    {
-        const float kSW=14; float vh=g_ctx.content_region.h;
-        bool nsb=g_content_height>vh+1;
-        if(nsb){
-            float ms=g_content_height-vh;
-            if (effects_enabled() && g_input.wheel_y != 0.0f) {
-                g_scroll_target_y -= g_input.wheel_y;
-                g_input.wheel_y = 0.0f;
-            } else if (!effects_enabled() && g_input.wheel_y != 0.0f) {
-                g_scroll_y -= g_input.wheel_y;
-                g_scroll_target_y = g_scroll_y;
-                g_input.wheel_y = 0.0f;
-            }
-            g_scroll_target_y=g_scroll_target_y<0?0:(g_scroll_target_y>ms?ms:g_scroll_target_y);
-            float tx=g_ctx.content_region.x+g_ctx.content_region.w+g_style.window_padding;
-            Rect track={tx,g_ctx.content_region.y,kSW,vh};
-            float th=fmaxf(20,(vh/g_content_height)*vh);
-            float tt=ms>0?g_scroll_y/ms:0;
-            float ty2=g_ctx.content_region.y+tt*(vh-th);
-            Rect thumb={tx,ty2,kSW,th};
-            bool thov=rect_contains(thumb,g_input.mouse_x,g_input.mouse_y);
-            bool trhov=rect_contains(track,g_input.mouse_x,g_input.mouse_y);
-            if(g_input.mouse_pressed&&thov){g_sb_dragging=true;g_sb_drag_mouse_y=g_input.mouse_y;g_sb_drag_scroll0=g_scroll_y;}
-            if(g_sb_dragging){
-                if(g_input.mouse_down||g_input.mouse_released){
-                    float sc=ms/fmaxf(1,vh-th);
-                    g_scroll_y=g_sb_drag_scroll0+(g_input.mouse_y-g_sb_drag_mouse_y)*sc;
-                    g_scroll_y=g_scroll_y<0?0:(g_scroll_y>ms?ms:g_scroll_y);
-                    g_scroll_target_y = g_scroll_y;
-                }
-                if(g_input.mouse_released)g_sb_dragging=false;
-            }
-            if(g_input.mouse_pressed&&trhov&&!thov){
-                if (effects_enabled()) {
-                    g_scroll_target_y += (g_input.mouse_y<ty2?-vh:vh);
-                    g_scroll_target_y=g_scroll_target_y<0?0:(g_scroll_target_y>ms?ms:g_scroll_target_y);
-                } else {
-                    g_scroll_y+=(g_input.mouse_y<ty2?-vh:vh);
-                    g_scroll_target_y = g_scroll_y;
-                    g_scroll_y=g_scroll_y<0?0:(g_scroll_y>ms?ms:g_scroll_y);
-                }
-            }
-            float thumb_hover = thov ? 1.0f : 0.0f;
-            draw_widget_chrome(track, 6, g_style.input_bg, g_style.border, 0.0f, 0.0f, 0.0f);
-            draw_widget_chrome(thumb, 6,
-                               g_sb_dragging ? g_style.button_active : g_style.button_hover,
-                               g_sb_dragging ? g_style.input_focus : g_style.border,
-                               thumb_hover, g_sb_dragging ? 1.0f : 0.0f, 0.0f);
-        } else {
-            if (effects_enabled() && g_input.wheel_y != 0.0f) {
-                g_scroll_target_y = 0;
-                g_input.wheel_y = 0.0f;
-            }
-        }
-        g_content_height=new_ch;
-    }
+    finish_window_scroll();
     if(g_debug.show_fps){
         char buf[64]; snprintf(buf,sizeof(buf),"FPS: %.0f  frame:%d  DPI:%.0f%%",g_fps,g_ctx.frame_index,g_renderer.dpi_scale*100);
         float lh=text_line_height(); Rect r={4,4,300,lh}; fill_rect(r,{0,0,0,.6f}); draw_text_utf8(buf,r,g_style.text_dim);
@@ -4269,15 +4345,9 @@ void end() {
     if(!g_dither_style.background_only) finish_window_dither();
     HRESULT hr=g_renderer.target->EndDraw(); g_drawing=false;
     if(hr==D2DERR_RECREATE_TARGET){release_render_target();create_render_target();}
-    bool keep_redrawing = g_redraw_requested || g_debug.show_fps ||
-                          g_debug.show_hovered_id || g_debug.show_active_id ||
-                          g_input.mouse_down || g_sb_dragging ||
-                          g_cmd.active || g_side_drawer.open || g_side_drawer.progress > 0.01f ||
-                          g_tooltip.requested || g_tooltip.active ||
-                          toasts_active() ||
-                          g_dropdown_overlay.active || g_dropdown_overlay_prev.active ||
-                          effects_need_redraw() || hr==D2DERR_RECREATE_TARGET;
-    wait_frame_limit();
+    update_pointer();
+    bool keep_redrawing = needs_frame() || g_debug.show_hovered_id || g_debug.show_active_id || hr==D2DERR_RECREATE_TARGET;
+    if (keep_redrawing) wait_frame_limit();
     g_redraw_requested = keep_redrawing;
     g_dropdown_overlay_prev = g_dropdown_overlay;
     g_ctx.tab_stops_prev=g_ctx.tab_stops; g_ctx.frame_index++;
@@ -4795,6 +4865,9 @@ struct LinuxImage { cairo_surface_t* surface = nullptr; };
 
 struct PlatformState {
     Display* display = nullptr; Window window = 0;
+    Cursor cursors[4]={};
+    int shm_completion=-1;
+    PointerShape pointer=PointerShape::Arrow;
     Atom wm_delete = 0; bool running = false; int width = 0, height = 0;
 };
 struct RendererState {
@@ -5170,7 +5243,10 @@ static bool create_back_buffer(int w, int h) {
 }
 
 static bool init_cairo() {
-    Display* dpy=g_platform.display; int s=DefaultScreen(dpy);
+    Display* dpy=g_platform.display;
+    int opcode,base,error;
+    // MIT-SHM completion has offset zero in the extension's event range.
+    g_platform.shm_completion=XQueryExtension(dpy,"MIT-SHM",&opcode,&base,&error)?base:-1;
     #if FTUI_HAS_GLX
     if(g_renderer.gpu.visual&&!g_renderer.gpu.init(dpy,g_platform.window)) {
         // Keep the chosen visual/colormap for the Xlib fallback.
@@ -5237,14 +5313,43 @@ static void wait_frame_limit() {
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
 }
 
+static void update_pointer() {
+    if (g_platform.pointer==g_ctx.pointer) return;
+    auto* display=g_platform.display;
+    auto shape=g_platform.pointer=g_ctx.pointer;
+    if (shape==PointerShape::Arrow) XUndefineCursor(display,g_platform.window);
+    else {
+        auto& handle=g_platform.cursors[int(shape)];
+        if (!handle) handle=XCreateFontCursor(display,shape==PointerShape::Text?XC_xterm:
+            shape==PointerShape::Hand?XC_hand2:XC_sb_h_double_arrow);
+        XDefineCursor(display,g_platform.window,handle);
+    }
+}
+static void free_pointers() {
+    for (auto& cursor:g_platform.cursors) {
+        if (cursor) XFreeCursor(g_platform.display,cursor);
+        cursor=0;
+    }
+    g_platform.pointer=PointerShape::Arrow;
+}
 static void wait_for_x_event() {
     if (!g_platform.display) return;
     int fd = ConnectionNumber(g_platform.display);
-    while (g_platform.running && !XPending(g_platform.display)) {
+    while (g_platform.running) {
+        // Cairo can post a completion after every upload. Repainting for
+        // that notification alone would keep an otherwise idle app busy.
+        while (XPending(g_platform.display)) {
+            XEvent event;
+            XPeekEvent(g_platform.display,&event);
+            if (event.type!=g_platform.shm_completion) return;
+            XNextEvent(g_platform.display,&event);
+        }
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(fd, &fds);
-        int r = select(fd + 1, &fds, nullptr, nullptr, nullptr);
+        int timeout=caret_wait_ms();
+        timeval wait={timeout/1000,(timeout%1000)*1000};
+        int r = select(fd + 1, &fds, nullptr, nullptr, timeout<0?nullptr:&wait);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
     }
@@ -5326,6 +5431,7 @@ static void handle_xevent(XEvent& ev) {
         }
         break; }
     case ButtonPress:
+        g_input.mouse_x=float(ev.xbutton.x);g_input.mouse_y=float(ev.xbutton.y);
         if (ev.xbutton.button==Button1) {
             g_input.mouse_pressed=g_input.mouse_down=true;
             g_input.mouse_x=(float)ev.xbutton.x; g_input.mouse_y=(float)ev.xbutton.y;
@@ -5344,6 +5450,12 @@ static void handle_xevent(XEvent& ev) {
             g_input.mouse_released=true; g_input.mouse_down=false;
             g_input.mouse_x=(float)ev.xbutton.x; g_input.mouse_y=(float)ev.xbutton.y;
         }
+        break;
+    case LeaveNotify:
+        if (!g_input.mouse_down) g_input.mouse_x=g_input.mouse_y=-1;
+        break;
+    case EnterNotify:
+        g_input.mouse_x=float(ev.xcrossing.x);g_input.mouse_y=float(ev.xcrossing.y);
         break;
     case MotionNotify:
         g_input.mouse_x=(float)ev.xmotion.x; g_input.mouse_y=(float)ev.xmotion.y; break;
@@ -5371,7 +5483,7 @@ static void handle_xevent(XEvent& ev) {
         if (ks==XK_Return||ks==XK_KP_Enter) g_input.key_enter=true;
         if (ks==XK_space) g_input.key_space=true;
         if (ks==XK_Escape) g_input.key_escape=true;
-        if (ks==XK_Tab) { if(g_input.shift_held)g_input.key_shift_tab=true;else g_input.key_tab=true; }
+        if (ks==XK_Tab || ks==XK_ISO_Left_Tab) { if(g_input.shift_held || ks==XK_ISO_Left_Tab)g_input.key_shift_tab=true;else g_input.key_tab=true; }
         if (ks==XK_Left)  g_input.key_left=true;
         if (ks==XK_Right) g_input.key_right=true;
         if (ks==XK_Up)    g_input.key_up=true;
@@ -5435,7 +5547,7 @@ bool create_window(const Config& cfg) {
                     PropModeReplace,reinterpret_cast<const unsigned char*>(&pid),1);
     apply_window_icon_handles(nullptr,nullptr,true,g_linux_icon_variant);
     if (!cfg.resizable){XSizeHints sh={};sh.flags=PMinSize|PMaxSize;sh.min_width=sh.max_width=cfg.width;sh.min_height=sh.max_height=cfg.height;XSetWMNormalHints(dpy,g_platform.window,&sh);}
-    XSelectInput(dpy,g_platform.window,ExposureMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|KeyPressMask|KeyReleaseMask|StructureNotifyMask|FocusChangeMask);
+    XSelectInput(dpy,g_platform.window,ExposureMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|EnterWindowMask|LeaveWindowMask|KeyPressMask|KeyReleaseMask|StructureNotifyMask|FocusChangeMask);
     g_xim=XOpenIM(dpy,nullptr,nullptr,nullptr);
     if (g_xim) g_xic=XCreateIC(g_xim,XNInputStyle,(XIMPreeditNothing|XIMStatusNothing),XNClientWindow,g_platform.window,XNFocusWindow,g_platform.window,(void*)nullptr);
     XMapWindow(dpy,g_platform.window); XFlush(dpy);
@@ -5451,6 +5563,7 @@ bool create_window(const Config& cfg) {
     g_window_opacity = clampf(cfg.window_opacity, 0.20f, 1.0f);
     g_scroll_y = g_scroll_target_y = 0;
     g_ta_scroll_y = g_ta_scroll_target_y = 0;
+    g_ctx={};g_input={};g_content_height=0;g_sb_dragging=false;
     reset_effect_state(cfg.enable_effects);
     if (!init_cairo()) return false;
     sync_native_window_transparency();
@@ -5483,6 +5596,7 @@ bool pump() {
         saw_event = true;
         XEvent ev; XNextEvent(g_platform.display,&ev); handle_xevent(ev);
         if (!g_platform.running) return false;
+        if (g_input.mouse_pressed || g_input.mouse_released) break;
     }
     if (saw_event) g_redraw_requested = true;
     return g_platform.running;
@@ -5490,7 +5604,12 @@ bool pump() {
 
 void begin() {
     using namespace internal;
+    g_ctx.pointer=PointerShape::Arrow;
+    g_ctx.reveal_focus=g_input.key_tab || g_input.key_shift_tab || g_focus_request_id;
+    if (!g_ctx.caret_deadline) g_ctx.caret_owner=0;
+    g_ctx.caret_deadline=0;
     g_ctx.first_item=true;
+    g_ctx.header_bottom=0;g_ctx.pointer_clipped=false;
     g_ctx.hot_id=0;
     g_frame_content_fx = {};
     g_active_collapse_fx_count = 0;
@@ -5531,7 +5650,7 @@ void begin() {
         g_scroll_y=0; g_scroll_target_y=0;
     } else if (effects_enabled()) {
         g_scroll_target_y=g_scroll_target_y<0?0:(g_scroll_target_y>ms?ms:g_scroll_target_y);
-        g_scroll_y = step_anim(g_scroll_y, g_scroll_target_y, g_dt, 16.0f);
+        g_scroll_y = step_anim(g_scroll_y, g_scroll_target_y, g_dt, 26.f, .08f);
     } else {
         g_scroll_target_y = g_scroll_y;
     }
@@ -5564,55 +5683,9 @@ void end() {
     using namespace internal;
     if (!g_drawing) return;
     finalize_pending_collapse_measure();
+    if (g_ctx.header_bottom>0) { pop_clip();g_ctx.pointer_clipped=false; }
     cairo_restore(g_renderer.cr); // pop content clip
-    float new_ch=g_ctx.cursor_y+g_scroll_y-g_ctx.content_region.y;
-    if(new_ch<0)new_ch=0;
-    {
-        const float kSW=14; float vh=g_ctx.content_region.h;
-        bool nsb=g_content_height>vh+1;
-        if(nsb){
-            float ms=g_content_height-vh;
-            if (effects_enabled() && g_input.wheel_y != 0.0f) {
-                g_scroll_target_y -= g_input.wheel_y;
-                g_input.wheel_y = 0.0f;
-            } else if (!effects_enabled() && g_input.wheel_y != 0.0f) {
-                g_scroll_y -= g_input.wheel_y;
-                g_scroll_target_y = g_scroll_y;
-                g_input.wheel_y = 0.0f;
-            }
-            g_scroll_target_y=g_scroll_target_y<0?0:(g_scroll_target_y>ms?ms:g_scroll_target_y);
-            float tx=g_ctx.content_region.x+g_ctx.content_region.w+g_style.window_padding;
-            Rect track={tx,g_ctx.content_region.y,kSW,vh};
-            float th=fmaxf(20,(vh/g_content_height)*vh);
-            float tt=ms>0?g_scroll_y/ms:0;
-            float ty2=g_ctx.content_region.y+tt*(vh-th);
-            Rect thumb={tx,ty2,kSW,th};
-            bool thov=rect_contains(thumb,g_input.mouse_x,g_input.mouse_y);
-            bool trhov=rect_contains(track,g_input.mouse_x,g_input.mouse_y);
-            if(g_input.mouse_pressed&&thov){g_sb_dragging=true;g_sb_drag_mouse_y=g_input.mouse_y;g_sb_drag_scroll0=g_scroll_y;}
-            if(g_sb_dragging){
-                if(g_input.mouse_down||g_input.mouse_released){float sc=ms/fmaxf(1,vh-th);g_scroll_y=g_sb_drag_scroll0+(g_input.mouse_y-g_sb_drag_mouse_y)*sc;g_scroll_y=g_scroll_y<0?0:(g_scroll_y>ms?ms:g_scroll_y);g_scroll_target_y=g_scroll_y;}
-                if(g_input.mouse_released)g_sb_dragging=false;
-            }
-            if(g_input.mouse_pressed&&trhov&&!thov){
-                if (effects_enabled()) {
-                    g_scroll_target_y+=(g_input.mouse_y<ty2?-vh:vh);
-                    g_scroll_target_y=g_scroll_target_y<0?0:(g_scroll_target_y>ms?ms:g_scroll_target_y);
-                } else {
-                    g_scroll_y+=(g_input.mouse_y<ty2?-vh:vh);
-                    g_scroll_target_y = g_scroll_y;
-                    g_scroll_y=g_scroll_y<0?0:(g_scroll_y>ms?ms:g_scroll_y);
-                }
-            }
-            fill_round_rect(track,6,g_style.input_bg);
-            fill_round_rect(thumb,6,g_sb_dragging?g_style.input_focus:thov?g_style.button_hover:g_style.border);
-        }
-        else if (effects_enabled() && g_input.wheel_y != 0.0f) {
-            g_scroll_target_y = 0;
-            g_input.wheel_y = 0.0f;
-        }
-        g_content_height=new_ch;
-    }
+    finish_window_scroll();
     if(g_debug.show_fps){
         char buf[64]; snprintf(buf,sizeof(buf),"FPS: %.0f  frame:%d  DPI:%.0f%%",g_fps,g_ctx.frame_index,g_renderer.dpi_scale*100);
         float lh=text_line_height(); Rect r={4,4,300,lh}; fill_rect(r,{0,0,0,.6f}); draw_text_utf8(buf,r,g_style.text_dim);
@@ -5631,15 +5704,10 @@ void end() {
     draw_tooltip_overlay();
     draw_toast_overlay();
     g_drawing=false;
+    update_pointer();
     swap_buffers();
-    bool keep_redrawing = g_redraw_requested || g_debug.show_fps ||
-                          g_input.mouse_down || g_sb_dragging ||
-                          g_cmd.active || g_side_drawer.open || g_side_drawer.progress > 0.01f ||
-                          g_tooltip.requested || g_tooltip.active ||
-                          toasts_active() ||
-                          g_dropdown_overlay.active || g_dropdown_overlay_prev.active ||
-                          effects_need_redraw();
-    wait_frame_limit();
+    bool keep_redrawing = needs_frame();
+    if (keep_redrawing) wait_frame_limit();
     g_redraw_requested = keep_redrawing;
     g_dropdown_overlay_prev = g_dropdown_overlay;
     g_ctx.tab_stops_prev=g_ctx.tab_stops; g_ctx.frame_index++;
@@ -5647,6 +5715,7 @@ void end() {
 
 void shutdown() {
     using namespace internal;
+    free_pointers();
     teardown_cairo();
     if(g_xic){XDestroyIC(g_xic);g_xic=nullptr;}
     if(g_xim){XCloseIM(g_xim);g_xim=nullptr;}
@@ -5762,13 +5831,14 @@ void open_child_window(const Config& cfg, std::function<void()> fn) {
     Atom nwn=XInternAtom(dpy,"_NET_WM_NAME",False),us=XInternAtom(dpy,"UTF8_STRING",False);
     XChangeProperty(dpy,g_platform.window,nwn,us,8,PropModeReplace,(unsigned char*)t,(int)strlen(t));
     if(!cfg.resizable){XSizeHints sh={};sh.flags=PMinSize|PMaxSize;sh.min_width=sh.max_width=cfg.width;sh.min_height=sh.max_height=cfg.height;XSetWMNormalHints(dpy,g_platform.window,&sh);}
-    XSelectInput(dpy,g_platform.window,ExposureMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|KeyPressMask|KeyReleaseMask|StructureNotifyMask|FocusChangeMask);
+    XSelectInput(dpy,g_platform.window,ExposureMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|EnterWindowMask|LeaveWindowMask|KeyPressMask|KeyReleaseMask|StructureNotifyMask|FocusChangeMask);
     g_xim=XOpenIM(dpy,nullptr,nullptr,nullptr);
     if(g_xim) g_xic=XCreateIC(g_xim,XNInputStyle,(XIMPreeditNothing|XIMStatusNothing),XNClientWindow,g_platform.window,XNFocusWindow,g_platform.window,(void*)nullptr);
     g_platform.width=cfg.width;g_platform.height=cfg.height;g_platform.running=true;
     XMapWindow(dpy,g_platform.window); XFlush(dpy);
     g_renderer.dpi_scale=s.r.dpi_scale;
     if(init_cairo()){sync_native_window_transparency();clock_gettime(CLOCK_MONOTONIC,&g_last_time);while(pump()){begin();fn();end();}}
+    free_pointers();
     teardown_cairo();
     if(g_xic){XDestroyIC(g_xic);g_xic=nullptr;}
     if(g_xim){XCloseIM(g_xim);g_xim=nullptr;}
@@ -5930,6 +6000,9 @@ void text(const char* label) {
     if (cfx.clip_active) push_clip(cfx.clip);
     if (g_debug.show_layout_rects) stroke_round_rect(r, 0, 1, {1,0,0,0.4f});
     Color ink=maybe_disabled(resolve_color(ColorRole::Text));
+    bool pin=title && g_side_drawer.active && !g_ctx.panel_target &&
+             g_ctx.content_region.h>=4*r.h && g_ctx.content_region.y==g_style.window_padding;
+    if (pin) r.y+=g_scroll_y;
     if (title && g_side_drawer.active) {
         float inset=std::max(0.f,g_side_drawer.launcher_rect.x+g_side_drawer.launcher_rect.w+12-r.x);
         r.x+=inset;r.w=std::max(0.f,r.w-inset);
@@ -5938,6 +6011,15 @@ void text(const char* label) {
         theme_canvas().text(vis,apply_draw_rect(r),ink,ui_font(1.5f,true));
     else draw_text_utf8(vis,r,ink);
     if (cfx.clip_active) pop_clip();
+    if (pin) {
+        // Keep the title and drawer launcher together above scrolling content.
+        g_ctx.header_bottom=r.y+r.h+g_style.item_spacing;
+        if (g_scroll_y>0)
+            draw_line(r.x,g_ctx.header_bottom-3,r.x+r.w,g_ctx.header_bottom-3,1,resolve_color(ColorRole::Border));
+        push_clip({0,g_ctx.header_bottom,float(g_platform.width),
+                   std::max(0.f,g_ctx.content_region.y+g_ctx.content_region.h-g_ctx.header_bottom)});
+        g_ctx.pointer_clipped=g_input.mouse_y<g_ctx.header_bottom;
+    }
     mark_last_item(0, r, rect_contains(r, g_input.mouse_x, g_input.mouse_y), false);
 }
 
@@ -5999,9 +6081,10 @@ static bool button_impl(const char* label, const Color* tint_override, const Col
     Rect r = next_rect(g_style.item_height);
     CollapseRectFx cfx = collapse_rect_fx(r);
     r = cfx.rect;
-    bool raw_hov = rect_contains(r, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(r, g_input.mouse_x, g_input.mouse_y);
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
+    if (hov) g_ctx.pointer=PointerShape::Hand;
     bool clicked = false;
 
     if (hov && g_input.mouse_pressed) { g_ctx.active_id = id; set_widget_focus(id, false); }
@@ -6047,7 +6130,13 @@ static bool button_impl(const char* label, const Color* tint_override, const Col
     }
     if (cfx.clip_active) push_clip(cfx.clip);
     draw_widget_chrome(r, g_style.rounding, maybe_disabled(bg), maybe_disabled(border), motion.hover, motion.active, focused ? 1.0f : 0.0f);
-    Rect text_r = offset_rect(r, 0.0f, motion.active * 1.0f);
+    if (standard_controls() && r.h>=16 && r.w>2*g_style.rounding+4) {
+        float inset=g_style.rounding+1;
+        float y=r.y+1.5f;
+        Color shine={1,1,1,(.085f+.06f*motion.hover)*(1-motion.active)*bg.a};
+        draw_line(r.x+inset,y,r.x+r.w-inset,y,1,maybe_disabled(shine));
+    }
+    Rect text_r = offset_rect(r, 0.0f, motion.active);
     Color label_color=lerp_color(text_dim,text,.72f+motion.hover*.20f+motion.active*.08f);
     if (paper_ink()) label_color=(bg.r*.2126f+bg.g*.7152f+bg.b*.0722f)<.179f ? Color{1,1,1,1} : Color{0,0,0,1};
     if (g_style.deep_theme==DeepTheme::Standard && (tint_override || tint_role)) {
@@ -6135,7 +6224,7 @@ bool side_menu(const char* label, const char* const* items, int count, int* sele
     bool last_hov = false, last_focus = false;
     for (int i = 0; i < count; ++i) {
         Rect ir = {outer.x + 8.0f, y + i * item_h, outer.w - 16.0f, item_h - 4.0f};
-        bool raw_hov = rect_contains(ir, g_input.mouse_x, g_input.mouse_y);
+        bool raw_hov = !g_ctx.pointer_clipped && rect_contains(ir, g_input.mouse_x, g_input.mouse_y);
         bool hov = raw_hov && enabled;
         int id = ids[i];
         if (hov && g_input.mouse_pressed) {
@@ -6146,7 +6235,7 @@ bool side_menu(const char* label, const char* const* items, int count, int* sele
             if (hov && current != i) { current = i; changed = true; }
             g_ctx.active_id = 0;
         }
-        if (hov) g_ctx.hot_id = id;
+        if (hov) { g_ctx.hot_id = id; g_ctx.pointer=PointerShape::Hand; }
         bool focused = is_widget_focused(id);
         bool sel = current == i;
         MotionSlot& motion = motion_slot_for(id);
@@ -6215,6 +6304,7 @@ bool side_menu_drawer(const char* label, const char* const* items, int count, in
         g_ctx.active_id = 0;
     }
     if (launcher_hov) {
+        g_ctx.pointer=PointerShape::Hand;
         g_ctx.hot_id = launcher_id;
         g_side_drawer_capture_input = true;
     }
@@ -6224,9 +6314,9 @@ bool side_menu_drawer(const char* label, const char* const* items, int count, in
     drawer.launcher_active = launcher_motion.active;
 
     float target = drawer.open ? 1.0f : 0.0f;
-    if (effects_enabled()) drawer.progress = step_anim(drawer.progress, target, g_dt, 16.0f);
+    if (effects_enabled()) drawer.progress = step_anim(drawer.progress, target, g_dt, 24.f);
     else drawer.progress = target;
-    if (fabsf(drawer.progress - target) > 0.01f) g_redraw_requested = true;
+
 
     float p = drawer.progress * drawer.progress * (3.0f - 2.0f * drawer.progress);
     float window_h = g_ctx.content_region.y + g_ctx.content_region.h + g_style.window_padding;
@@ -6264,10 +6354,8 @@ bool side_menu_drawer(const char* label, const char* const* items, int count, in
     }
 
     *selected = drawer.selected;
-    if (drawer.open || drawer.progress > 0.01f) {
-        g_side_drawer_capture_input = true;
-        g_redraw_requested = true;
-    }
+    if (drawer.open || drawer.progress > 0.01f) g_side_drawer_capture_input = true;
+    if (drawer.open != (target>0)) g_redraw_requested=true;
     return changed;
 }
 
@@ -6285,22 +6373,34 @@ bool input(const char* label, char* buffer, int buffer_size,
     CollapseRectFx cfx = collapse_rect_fx(target_outer);
     Rect outer = cfx.rect;
     Rect r = labeled_body_rect(vis, outer);
-    bool raw_hov = rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
+    if (hov && rect_contains(r,g_input.mouse_x,g_input.mouse_y)) g_ctx.pointer=PointerShape::Text;
 
-    // Click to focus
+    ScrollSlot& horizontal=scroll_slot_for(id ^ 0x285a12);
+    float& scroll_x=horizontal.current;
+    bool password=(flags & InputFlags::Password)!=0;
+    bool extending=g_input.shift_held && g_text_cursor_id==id && is_widget_focused(id);
     if (hov && g_input.mouse_pressed) {
-        set_widget_focus(id, true);
-        g_text_cursor_id = id;
-        int len = (int)strlen(buffer);
-        // Place cursor at click position
-        float inner_x = r.x + 8.0f;
-        g_text_cursor = byte_from_x(buffer, g_input.mouse_x - inner_x);
-        g_text_sel_anchor = g_text_cursor;
+        set_widget_focus(id,true);
+        g_ctx.active_id=id;
+        g_text_cursor_id=id;
+    }
+    if (g_ctx.active_id==id) {
+        if (enabled && (g_input.mouse_down || g_input.mouse_pressed || g_input.mouse_released)) {
+            float x=g_input.mouse_x-r.x-8.f+scroll_x;
+            if (password) {
+                int count=byte_from_x(std::string(utf8_char_count(buffer,(int)strlen(buffer)),'*').c_str(),x);
+                g_text_cursor=0;
+                while (count-->0 && buffer[g_text_cursor]) g_text_cursor=utf8_advance(buffer,g_text_cursor);
+            } else g_text_cursor=byte_from_x(buffer,x);
+            if (g_input.mouse_pressed && !extending) g_text_sel_anchor=g_text_cursor;
+        }
+        if (g_input.mouse_released) g_ctx.active_id=0;
     }
 
-    bool focused = is_widget_focused(id);
+    bool focused = enabled && is_widget_focused(id);
     bool changed = false;
 
     if (focused) {
@@ -6457,15 +6557,17 @@ bool input(const char* label, char* buffer, int buffer_size,
     else disp = buffer;
 
     // Scroll so cursor is visible
-    static float s_scroll[256] = {}; // per-hash scroll offset (limited slots)
-    int slot = (id ^ (id >> 8)) & 0xFF;
-    float& scroll_x = s_scroll[slot];
+    auto display_width=[&](int pos) {
+        return measure_text_at(disp.c_str(),password?utf8_char_count(buffer,pos):pos);
+    };
     if (focused) {
-        float cx = measure_text_at(disp.c_str(), g_text_cursor);
+        float cx = display_width(g_text_cursor);
         float vis_w = inner.w;
         if (cx - scroll_x > vis_w - 4) scroll_x = cx - vis_w + 4;
         if (cx - scroll_x < 0)         scroll_x = cx;
-        if (scroll_x < 0) scroll_x = 0;
+        scroll_x=clampf(scroll_x,0.f,std::max(0.f,display_width(len)-vis_w+4));
+    } else {
+        scroll_x=0;
     }
 
     push_clip(inner);
@@ -6474,8 +6576,8 @@ bool input(const char* label, char* buffer, int buffer_size,
     if (focused && g_text_sel_anchor != g_text_cursor) {
         int lo = g_text_sel_anchor < g_text_cursor ? g_text_sel_anchor : g_text_cursor;
         int hi = g_text_sel_anchor > g_text_cursor ? g_text_sel_anchor : g_text_cursor;
-        float sx = inner.x - scroll_x + measure_text_at(disp.c_str(), lo);
-        float ex = inner.x - scroll_x + measure_text_at(disp.c_str(), hi);
+        float sx = inner.x - scroll_x + display_width(lo);
+        float ex = inner.x - scroll_x + display_width(hi);
         Rect sel_r = {sx, r.y + 4, ex - sx, r.h - 8};
         Color sel_col = focus; sel_col.a = 0.35f;
         fill_rect(sel_r, sel_col);
@@ -6485,8 +6587,8 @@ bool input(const char* label, char* buffer, int buffer_size,
     draw_text_utf8(disp.c_str(), text_r, maybe_disabled(text));
 
     // Cursor blink
-    if (focused && (g_ctx.frame_index / 30) % 2 == 0) {
-        float cx = inner.x - scroll_x + measure_text_at(disp.c_str(), g_text_cursor);
+    if (focused && g_text_cursor==g_text_sel_anchor && caret_visible(id)) {
+        float cx = inner.x - scroll_x + display_width(g_text_cursor);
         draw_line(cx, r.y + 5, cx, r.y + r.h - 5, 1.5f, maybe_disabled(text));
     }
 
@@ -6519,17 +6621,19 @@ bool text_area_ex(const char* label, char* buffer, int buffer_size, int rows, Te
     CollapseRectFx cfx = collapse_rect_fx(target_outer);
     Rect outer = cfx.rect;
     Rect r = labeled_body_rect(vis, outer);
-    bool raw_hov = rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
+    if (hov && rect_contains(r,g_input.mouse_x,g_input.mouse_y)) g_ctx.pointer=PointerShape::Text;
 
     if (hov && g_input.mouse_pressed) {
         set_widget_focus(id, true);
         g_ta_cursor_id = id;
     }
 
-    bool focused = is_widget_focused(id);
+    bool focused = enabled && is_widget_focused(id);
     bool changed = false;
+    int previous_cursor=g_ta_cursor_id==id?g_ta_cursor:-1;
 
     float pad_x = 6.0f, pad_y = 4.0f;
     float text_w = r.w - pad_x * 2.0f - 8.0f;
@@ -6549,7 +6653,7 @@ bool text_area_ex(const char* label, char* buffer, int buffer_size, int rows, Te
     std::vector<TextRange> lines;
     rebuild_lines(lines);
 
-    if (focused) {
+    if (focused && enabled) {
         g_ctx.focused_input_id = id;
         int len = (int)strlen(buffer);
         if (g_ta_cursor_id != id) {
@@ -6697,8 +6801,10 @@ bool text_area_ex(const char* label, char* buffer, int buffer_size, int rows, Te
         if (visible_h < lh) visible_h = lh;
         int cur_line = line_index_for(lines, g_ta_cursor);
         float cursor_y_in_widget = (float)cur_line * lh;
-        if (cursor_y_in_widget - ta_scroll_target_y < 0.0f) ta_scroll_target_y = cursor_y_in_widget;
-        if (cursor_y_in_widget + lh - ta_scroll_target_y > visible_h) ta_scroll_target_y = cursor_y_in_widget + lh - visible_h;
+        if (previous_cursor!=g_ta_cursor || changed) {
+            if (cursor_y_in_widget < ta_scroll_target_y) ta_scroll_target_y = cursor_y_in_widget;
+            if (cursor_y_in_widget + lh - ta_scroll_target_y > visible_h) ta_scroll_target_y = cursor_y_in_widget + lh - visible_h;
+        }
         if (ta_scroll_target_y < 0.0f) ta_scroll_target_y = 0.0f;
     }
 
@@ -6732,7 +6838,7 @@ bool text_area_ex(const char* label, char* buffer, int buffer_size, int rows, Te
     float ta_max_scroll = total_h > ta_visible_h ? (total_h - ta_visible_h) : 0.0f;
     if ((flags & TextAreaFlags::AutoScrollBottom) && !focused) ta_scroll_target_y = ta_max_scroll;
     ta_scroll_target_y = clampf(ta_scroll_target_y, 0.0f, ta_max_scroll);
-    if (effects_enabled()) ta_scroll_y = step_anim(ta_scroll_y, ta_scroll_target_y, g_dt, 18.0f);
+    if (effects_enabled()) ta_scroll_y = step_anim(ta_scroll_y, ta_scroll_target_y, g_dt, 26.f, .08f);
     else ta_scroll_y = ta_scroll_target_y;
     ta_scroll_y = clampf(ta_scroll_y, 0.0f, ta_max_scroll);
 
@@ -6762,7 +6868,7 @@ bool text_area_ex(const char* label, char* buffer, int buffer_size, int rows, Te
             draw_text_utf8(line_str.c_str(), lr, maybe_disabled(text));
         }
 
-        if (focused && g_ta_cursor >= tr.start && g_ta_cursor <= tr.end && (g_ctx.frame_index / 30) % 2 == 0) {
+        if (focused && g_ta_cursor==g_ta_sel_anchor && g_ta_cursor >= tr.start && g_ta_cursor <= tr.end && caret_visible(id)) {
             float cx = r.x + pad_x + measure_text_at(buffer + tr.start, g_ta_cursor - tr.start);
             draw_line(cx, line_y + 2, cx, line_y + lh - 2, 1.5f, maybe_disabled(text));
         }
@@ -6810,12 +6916,13 @@ void log_view(const char* label, const char* text, int rows, LogViewFlags flags)
     CollapseRectFx cfx = collapse_rect_fx(target_outer);
     Rect outer = cfx.rect;
     Rect r = labeled_body_rect(vis, outer);
-    bool raw_hov = rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
     bool focused = is_widget_focused(id);
 
     const char* src = text ? text : "";
+    if (hov && rect_contains(r,g_input.mouse_x,g_input.mouse_y)) g_ctx.pointer=PointerShape::Text;
     int len = (int)strlen(src);
 
     if (hov && g_input.mouse_pressed) {
@@ -6839,9 +6946,6 @@ void log_view(const char* label, const char* text, int rows, LogViewFlags flags)
     float total_h = (float)lines.size() * lh;
     float max_scroll = total_h > visible_h ? (total_h - visible_h) : 0.0f;
     if ((flags & LogViewFlags::AutoScrollBottom) && !focused) slot.target = max_scroll;
-    if (effects_enabled()) slot.current = step_anim(slot.current, slot.target, g_dt, 18.0f);
-    else slot.current = slot.target;
-    slot.current = clampf(slot.current, 0.0f, max_scroll);
     slot.target = clampf(slot.target, 0.0f, max_scroll);
 
     if (hov && g_input.wheel_y != 0.0f) {
@@ -6849,6 +6953,8 @@ void log_view(const char* label, const char* text, int rows, LogViewFlags flags)
         slot.target = clampf(slot.target, 0.0f, max_scroll);
         g_input.wheel_y = 0.0f;
     }
+    slot.current=effects_enabled()?step_anim(slot.current,slot.target,g_dt,26.f,.08f):slot.target;
+    slot.current=clampf(slot.current,0.f,max_scroll);
 
     if (focused) {
         if (g_input.ctrl_held && g_input.text_input_count > 0 && g_input.text_input[0] == 1) {
@@ -6946,9 +7052,10 @@ bool checkbox(const char* label, bool* value) {
     Rect r = next_rect(g_style.item_height);
     CollapseRectFx cfx = collapse_rect_fx(r);
     r = cfx.rect;
-    bool raw_hov = rect_contains(r, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(r, g_input.mouse_x, g_input.mouse_y);
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
+    if (hov) g_ctx.pointer=PointerShape::Hand;
     bool focused = is_widget_focused(id);
     bool clicked = false;
 
@@ -7035,9 +7142,10 @@ bool slider_float(const char* label, float* value, float min_v, float max_v) {
     float value_w = std::min(80.f,r.w*.45f);
     float inset=standard_controls()?8.f:0.f;
     Rect track_r = {r.x+inset, r.y+r.h*.5f-3, std::max(1.f,r.w-value_w-2*inset),6};
-    bool raw_hov = rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
+    if (hov || g_ctx.active_id==id) g_ctx.pointer=PointerShape::Horizontal;
     bool focused = is_widget_focused(id);
     bool changed = false;
 
@@ -7046,13 +7154,13 @@ bool slider_float(const char* label, float* value, float min_v, float max_v) {
         g_ctx.active_id = id;
     }
     if (g_ctx.active_id == id) {
-        if (g_input.mouse_released) g_ctx.active_id = 0;
-        else if (enabled) {
+        if (enabled) {
             float t = (g_input.mouse_x - track_r.x) / track_r.w;
             t = clampf(t, 0.0f, 1.0f);
             float nv = min_v + t * (max_v - min_v);
             if (nv != *value) { *value = nv; changed = true; }
         }
+        if (g_input.mouse_released) g_ctx.active_id=0;
     }
 
     if (focused && enabled && max_v > min_v) {
@@ -7094,13 +7202,15 @@ bool slider_float(const char* label, float* value, float min_v, float max_v) {
     Rect fill_r = {track_r.x, track_r.y, track_r.w * t, track_r.h};
     if (fill_r.w > 0.0f) fill_round_rect(fill_r, 3.0f, maybe_disabled(with_alpha(focus, 0.78f + motion.active * 0.18f)));
 
-    float knob_sz = standard_controls()?16.f:14.f;
+    float knob_sz = standard_controls()?16.f+2.f*motion.hover-2.f*motion.active:14.f;
     Rect knob = {track_r.x + track_r.w * t - knob_sz * 0.5f, r.y + r.h * 0.5f - knob_sz * 0.5f, knob_sz, knob_sz};
     Color knob_col = lerp_color(button, button_hover, motion.hover);
     knob_col = lerp_color(knob_col, button_active, motion.active);
     if (standard_controls()) {
-        fill_round_rect(knob,8,maybe_disabled(text));
-        stroke_round_rect(knob,8,focused?3:2,maybe_disabled(focus));
+        if (motion.hover>0 || focused)
+            fill_round_rect({knob.x-4,knob.y-4,knob.w+8,knob.h+8},14,maybe_disabled(with_alpha(focus,.12f*motion.hover+.09f*motion.focus)));
+        fill_round_rect(knob,knob_sz*.5f,maybe_disabled(text));
+        stroke_round_rect(knob,knob_sz*.5f,focused?3:2,maybe_disabled(focus));
     } else draw_widget_chrome(knob, knob_sz * 0.5f, maybe_disabled(knob_col), maybe_disabled(focus),
                        motion.hover, motion.active, focused ? 1.0f : 0.0f);
 
@@ -7238,12 +7348,24 @@ void progress_bar(float progress, const ProgressStyle& style) {
     CollapseRectFx cfx = collapse_rect_fx(outer);
     outer = cfx.rect;
     Rect r = {outer.x, outer.y + label_h, outer.w, h};
-    bool raw_hov = rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
 
     Color fill = style.fill_color.a >= 0.0f ? style.fill_color : resolve_color(style.fill_role);
     if (cfx.clip_active) push_clip(cfx.clip);
     if (label && label[0]) draw_widget_label(label, outer, false);
 
+    bool inline_percent=standard_controls() && label_h>0 && style.show_percent &&
+        measure_text_width(label)+60.f<r.w;
+    if (inline_percent) {
+        char pct[32];
+        snprintf(pct,sizeof(pct),"%.0f%%",p*100.f);
+        Rect value={outer.x,outer.y,outer.w,label_h};
+        theme_canvas().text(pct,apply_draw_rect(value),maybe_disabled(resolve_color(ColorRole::Text)),ui_font(.875f,true,Align::End));
+        if (!style.mask_path && !style.mask_shape && !style.mask_svg) {
+            r.y+=(r.h-10)*.5f;
+            r.h=10;
+        }
+    }
     bool painted=false;
     if (g_style.native_painter && g_style.native_painter->progress) {
         auto canvas=theme_canvas();
@@ -7258,7 +7380,8 @@ void progress_bar(float progress, const ProgressStyle& style) {
         Color track = resolve_color(ColorRole::InputBg);
         Color border = resolve_color(ColorRole::Border);
         draw_widget_chrome(r, fmaxf(3.0f, g_style.rounding * 0.55f), maybe_disabled(track), maybe_disabled(border), 0.0f, 0.0f, 0.0f);
-        Rect inner = {r.x + 3.0f, r.y + 3.0f, r.w - 6.0f, r.h - 6.0f};
+        float pad=inline_percent?1.f:3.f;
+        Rect inner = {r.x+pad,r.y+pad,r.w-2*pad,r.h-2*pad};
         if (inner.w > 0.0f && inner.h > 0.0f && p > 0.0f) {
             float fill_w = inner.w * p;
             if (paper_ink()) {
@@ -7301,7 +7424,7 @@ void progress_bar(float progress, const ProgressStyle& style) {
         }
     }
 
-    if (style.show_percent) {
+    if (style.show_percent && !inline_percent) {
         char pct[32];
         snprintf(pct, sizeof(pct), "%.0f%%", p * 100.0f);
         float text_w = measure_text_width(pct);
@@ -7376,6 +7499,18 @@ bool tabs(const char* const* labels, int count, int* selected) {
         if (is_widget_focused(ids[i])) focused_idx = i;
     }
 
+    if (!g_ctx.pointer_clipped && enabled && tab_w>0 && rect_contains(r,g_input.mouse_x,g_input.mouse_y)) {
+        int i=std::min(count-1,int((g_input.mouse_x-r.x)/tab_w));
+        if (g_input.mouse_pressed) {
+            set_widget_focus(ids[i],false);
+            g_ctx.active_id=ids[i];
+        }
+        if (g_input.mouse_released && g_ctx.active_id==ids[i] && current_selected!=i) {
+            current_selected=i;
+            changed=true;
+        }
+    }
+    if (g_input.mouse_released && std::find(ids.begin(),ids.end(),g_ctx.active_id)!=ids.end()) g_ctx.active_id=0;
     if (focused_idx >= 0 && enabled) {
         int next_idx = focused_idx;
         if (g_input.key_left) next_idx = focused_idx > 0 ? focused_idx - 1 : 0;
@@ -7405,17 +7540,9 @@ bool tabs(const char* const* labels, int count, int* selected) {
         int id = ids[i];
 
         Rect tr = {r.x + i * tab_w, r.y, tab_w, tab_h};
-        bool raw_hov = rect_contains(tr, g_input.mouse_x, g_input.mouse_y);
+        bool raw_hov = !g_ctx.pointer_clipped && rect_contains(tr, g_input.mouse_x, g_input.mouse_y);
         bool hov = raw_hov && enabled;
-
-        if (hov && g_input.mouse_pressed) {
-            set_widget_focus(id, false);
-            g_ctx.active_id = id;
-        }
-        if (g_ctx.active_id == id && g_input.mouse_released) {
-            if (hov && current_selected != i) { current_selected = i; changed = true; }
-            g_ctx.active_id = 0;
-        }
+        if (hov) g_ctx.pointer=PointerShape::Hand;
 
         bool focused = is_widget_focused(id);
         bool sel = (current_selected == i);
@@ -7435,9 +7562,10 @@ bool tabs(const char* const* labels, int count, int* selected) {
         bg = lerp_color(bg, button_active, sel ? 0.22f : motion.active * 0.75f);
         Color border_col = lerp_color(border, focus, (focused ? 0.55f : 0.0f) + (sel ? 0.18f : 0.0f));
         if (standard_controls()) {
-            if (sel||hov||focused) fill_round_rect({tr.x+2,tr.y,tr.w-4,tr.h-2},g_style.rounding,maybe_disabled(sel?panel:bg));
+            Color face=sel?lerp_color(panel,focus,.08f):with_alpha(bg,focused?1.f:motion.hover*.72f);
+            if (face.a>0) fill_round_rect({tr.x+2,tr.y,tr.w-4,tr.h-2},g_style.rounding,maybe_disabled(face));
             if (focused) stroke_round_rect({tr.x+2,tr.y,tr.w-4,tr.h-2},g_style.rounding,1,maybe_disabled(focus));
-            theme_canvas().text(vis,apply_draw_rect(tr),maybe_disabled(sel?focus:hov?text:text_dim),ui_font(.94f,sel,Align::Center));
+            theme_canvas().text(vis,apply_draw_rect(tr),maybe_disabled(sel?focus:lerp_color(text_dim,text,motion.hover)),ui_font(.94f,sel,Align::Center));
             continue;
         }
         draw_widget_chrome(tr, g_style.rounding, maybe_disabled(bg), maybe_disabled(border_col), motion.hover, motion.active, focused ? 1.0f : 0.0f);
@@ -7447,9 +7575,6 @@ bool tabs(const char* const* labels, int count, int* selected) {
     *selected = current_selected;
 
     if (current_selected != fx.selected) {
-#if FTUI_WINDOWS_EFFECTS
-        if (effects_enabled()) capture_frame_snapshot();
-#endif
         fx.previous = fx.selected;
         fx.selected = current_selected;
         fx.dir = fx.selected >= fx.previous ? 1 : -1;
@@ -7459,7 +7584,8 @@ bool tabs(const char* const* labels, int count, int* selected) {
 
     if (effects_enabled()) {
         if (fx.switch_t < 1.0f) {
-            fx.switch_t += g_dt / 0.18f;
+            fx.switch_t += animation_delta(g_dt) / .14f;
+            if (fx.switch_t<1.f) g_redraw_requested=true;
             if (fx.switch_t > 1.0f) fx.switch_t = 1.0f;
         }
     } else {
@@ -7469,12 +7595,16 @@ bool tabs(const char* const* labels, int count, int* selected) {
     if (have_selected_rect) {
         float target_x = selected_rect.x + 4.0f;
         float target_w = fmaxf(18.0f, selected_rect.w - 8.0f);
+        if (standard_controls()) {
+            target_w=std::min(target_w, std::clamp(selected_rect.w*.42f,28.f,84.f));
+            target_x=selected_rect.x+(selected_rect.w-target_w)*.5f;
+        }
         if (fx.underline_w <= 0.0f) {
             fx.underline_x = target_x;
             fx.underline_w = target_w;
         } else if (effects_enabled()) {
-            fx.underline_x = step_anim(fx.underline_x, target_x, g_dt, 20.0f);
-            fx.underline_w = step_anim(fx.underline_w, target_w, g_dt, 20.0f);
+            fx.underline_x = step_anim(fx.underline_x, target_x, g_dt, 34.f, .08f);
+            fx.underline_w = step_anim(fx.underline_w, target_w, g_dt, 34.f, .08f);
         } else {
             fx.underline_x = target_x;
             fx.underline_w = target_w;
@@ -7483,7 +7613,7 @@ bool tabs(const char* const* labels, int count, int* selected) {
         fill_round_rect(accent, 1.5f, with_alpha(focus, 0.78f));
     }
 
-    if (effects_enabled() && g_tab_content_owner == bar_id && fx.switch_t < 1.0f && !g_frame_content_fx.active) {
+    if (!standard_controls() && effects_enabled() && g_tab_content_owner == bar_id && fx.switch_t < 1.0f && !g_frame_content_fx.active) {
         float p = ease_smooth(fx.switch_t);
         g_frame_content_fx.active = true;
         g_frame_content_fx.owner = bar_id;
@@ -7650,7 +7780,7 @@ bool table(const char* label, const std::vector<std::string>& headers,
     float h=std::max(20.0f,g_style.item_height);
     Rect body={}, outer=next_labeled_rect(vis,h*(visible+(options.headers?1:0)),&body);
     register_focusable(id);
-    bool hit=rect_contains(body,g_input.mouse_x,g_input.mouse_y);
+    bool hit=!g_ctx.pointer_clipped && rect_contains(body,g_input.mouse_x,g_input.mouse_y);
     bool enabled=widget_interaction_enabled();
     bool focused=is_widget_focused(id), changed=false;
     if (enabled && hit && g_input.mouse_pressed) { set_widget_focus(id,false); focused=true; }
@@ -7687,6 +7817,7 @@ bool table(const char* label, const std::vector<std::string>& headers,
         for (int c=0;c<columns;++c) {
             Rect cell={body.x+c*cw,body.y,cw,h};
             bool hot=enabled && options.sortable && rect_contains(cell,g_input.mouse_x,g_input.mouse_y);
+            if (hot && hit) g_ctx.pointer=PointerShape::Hand;
             fill_rect(cell,color(hot?ColorRole::ButtonHover:ColorRole::Panel));
             bool sorted=state.sort_column==c;
             const char* name=c<(int)headers.size()?headers[c].c_str():"";
@@ -7704,7 +7835,7 @@ bool table(const char* label, const std::vector<std::string>& headers,
     for (int v=0;v<visible && state.first_row+v<order.count;++v) {
         int source=order[state.first_row+v];
         Rect rr={body.x,body.y+(v+(options.headers?1:0))*h,body.w,h};
-        bool hot=enabled && rect_contains(rr,g_input.mouse_x,g_input.mouse_y);
+        bool hot=enabled && hit && rect_contains(rr,g_input.mouse_x,g_input.mouse_y);
         if (hot && g_input.mouse_pressed) {
             changed|=state.selected_row!=source; state.selected_row=source;
         }
@@ -7760,10 +7891,11 @@ bool dropdown(const char* label, const char* const* items, int count, int* selec
     Rect outer = cfx.rect;
     Rect r = labeled_body_rect(vis, outer);
     bool open = (g_dropdown_open_id == id);
-    bool raw_hov = rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
     bool base_enabled = (g_disabled_depth == 0) && (!g_modal_open_id || g_inside_modal);
     bool enabled = base_enabled && (!g_dropdown_capture_input || open);
     bool hov = raw_hov && enabled;
+    if (hov) g_ctx.pointer=PointerShape::Hand;
     bool focused = is_widget_focused(id);
     bool changed = false;
     ScrollSlot& slot = scroll_slot_for(id ^ 0x330011);
@@ -7777,7 +7909,7 @@ bool dropdown(const char* label, const char* const* items, int count, int* selec
         if (hov) {
             bool was_open = open;
 #if FTUI_WINDOWS_EFFECTS
-            if (effects_enabled() && !was_open) capture_frame_snapshot();
+            if (effects_enabled() && !was_open && g_backdrop_effect==BackdropEffect::Blur) capture_frame_snapshot();
 #endif
             g_dropdown_open_id = open ? 0 : id;
             open = !open;
@@ -7787,7 +7919,7 @@ bool dropdown(const char* label, const char* const* items, int count, int* selec
     if (focused && enabled && (g_input.key_space || g_input.key_enter)) {
         bool was_open = open;
 #if FTUI_WINDOWS_EFFECTS
-        if (effects_enabled() && !was_open) capture_frame_snapshot();
+        if (effects_enabled() && !was_open && g_backdrop_effect==BackdropEffect::Blur) capture_frame_snapshot();
 #endif
         g_dropdown_open_id = open ? 0 : id;
         open = !open;
@@ -7818,7 +7950,7 @@ bool dropdown(const char* label, const char* const* items, int count, int* selec
         }
     }
 
-    if (effects_enabled()) popup_fx.progress = step_anim(popup_fx.progress, open ? 1.0f : 0.0f, g_dt, 18.0f);
+    if (effects_enabled()) popup_fx.progress = step_anim(popup_fx.progress, open ? 1.0f : 0.0f, g_dt, 35.f);
     else popup_fx.progress = open ? 1.0f : 0.0f;
     float popup_p = ease_smooth(popup_fx.progress);
     bool popup_visible = open || popup_fx.progress > 0.01f;
@@ -7827,6 +7959,7 @@ bool dropdown(const char* label, const char* const* items, int count, int* selec
         ? Rect{r.x, r.y - 4.0f - popup_anim_h, r.w, popup_anim_h}
         : Rect{r.x, r.y + r.h + 4.0f, r.w, popup_anim_h};
     bool popup_hov = popup_visible && rect_contains(popup_r, g_input.mouse_x, g_input.mouse_y);
+    if (open && popup_hov) g_ctx.pointer=PointerShape::Hand;
     bool consume_mouse = false;
 
     if (open && g_input.mouse_pressed && !raw_hov && !popup_hov) {
@@ -7857,18 +7990,29 @@ bool dropdown(const char* label, const char* const* items, int count, int* selec
     Rect text_r = {r.x + 10.0f, r.y, r.w - 34.0f, r.h};
     draw_text_utf8(current ? current : "", text_r, maybe_disabled(text));
     Rect arrow_r = {r.x + r.w - 22.0f, r.y + (r.h - 8.0f) * 0.5f, 10.0f, 8.0f};
-    fill_triangle(arrow_r, (open && open_up) ? 1 : 0, maybe_disabled(text_dim));
+    if (standard_controls()) {
+        float x=arrow_r.x,y=arrow_r.y+4,dy=2.5f*(1.f-2.f*popup_p);
+        Color ink=maybe_disabled(lerp_color(text_dim,focus,popup_p));
+        draw_line(x,y-dy,x+5.5f,y+dy,1.8f,ink);
+        draw_line(x+4.5f,y+dy,x+10,y-dy,1.8f,ink);
+    } else fill_triangle(arrow_r, (open && open_up) ? 1 : 0, maybe_disabled(text_dim));
     if (cfx.clip_active) pop_clip();
 
     if (popup_visible && popup_anim_h > 8.0f) {
         float max_scroll = count * item_h - (popup_h - 8.0f);
         if (max_scroll < 0.0f) max_scroll = 0.0f;
+        if (selected && count>0 && (slot.last_selected!=*selected || !g_dropdown_overlay_prev.active)) {
+            slot.last_selected=*selected;
+            float top=*selected*item_h;
+            slot.target=std::min(top,std::max(slot.target,top+item_h-(popup_h-8)));
+        }
+        slot.target=clampf(slot.target,0.f,max_scroll);
         if (open && popup_hov && g_input.wheel_y != 0.0f) {
             slot.target -= g_input.wheel_y;
             slot.target = clampf(slot.target, 0.0f, max_scroll);
             g_input.wheel_y = 0.0f;
         }
-        if (effects_enabled()) slot.current = step_anim(slot.current, slot.target, g_dt, 18.0f);
+        if (effects_enabled()) slot.current = step_anim(slot.current, slot.target, g_dt, 26.f, .08f);
         else slot.current = slot.target;
         slot.current = clampf(slot.current, 0.0f, max_scroll);
 
@@ -7876,7 +8020,7 @@ bool dropdown(const char* label, const char* const* items, int count, int* selec
             Rect ir = {popup_r.x + 4.0f, popup_r.y + 4.0f - slot.current + i * item_h, popup_r.w - 8.0f, item_h};
             if (ir.y + ir.h < popup_r.y || ir.y > popup_r.y + popup_r.h) continue;
             bool item_hov = open && rect_contains(ir, g_input.mouse_x, g_input.mouse_y);
-            if (item_hov && g_input.mouse_pressed && enabled) {
+            if (popup_hov && item_hov && g_input.mouse_pressed && enabled) {
                 if (selected && *selected != i) changed = true;
                 if (selected) *selected = i;
                 g_dropdown_open_id = 0;
@@ -7913,6 +8057,7 @@ bool dropdown(const char* label, const char* const* items, int count, int* selec
     if ((open || popup_visible) && (popup_hov || raw_hov || g_input.mouse_pressed || g_input.mouse_released || g_input.mouse_down)) {
         consume_mouse = true;
     }
+    if (!open && popup_visible) g_redraw_requested=true;
     if (consume_mouse) {
         g_input.mouse_pressed = false;
         g_input.mouse_released = false;
@@ -7945,9 +8090,10 @@ bool listbox(const char* label, const char* const* items, int count, int* select
     CollapseRectFx cfx = collapse_rect_fx(target_outer);
     Rect outer = cfx.rect;
     Rect r = labeled_body_rect(vis, outer);
-    bool raw_hov = rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
+    if (hov) g_ctx.pointer=PointerShape::Hand;
     bool focused = is_widget_focused(id);
     bool changed = false;
     ScrollSlot& slot = scroll_slot_for(id ^ 0x774411);
@@ -7967,7 +8113,8 @@ bool listbox(const char* label, const char* const* items, int count, int* select
     float visible_h = r.h - 8.0f;
     float total_h = count * item_h;
     float max_scroll = total_h > visible_h ? (total_h - visible_h) : 0.0f;
-    if (selected && count > 0) {
+    if (selected && count>0 && (slot.last_selected!=*selected || g_input.key_up || g_input.key_down)) {
+        slot.last_selected=*selected;
         float item_top = *selected * item_h;
         float item_bot = item_top + item_h;
         if (item_top < slot.target) slot.target = item_top;
@@ -7979,7 +8126,7 @@ bool listbox(const char* label, const char* const* items, int count, int* select
         slot.target = clampf(slot.target, 0.0f, max_scroll);
         g_input.wheel_y = 0.0f;
     }
-    if (effects_enabled()) slot.current = step_anim(slot.current, slot.target, g_dt, 18.0f);
+    if (effects_enabled()) slot.current = step_anim(slot.current, slot.target, g_dt, 26.f, .08f);
     else slot.current = slot.target;
     slot.current = clampf(slot.current, 0.0f, max_scroll);
 
@@ -8002,10 +8149,12 @@ bool listbox(const char* label, const char* const* items, int count, int* select
     if (clip_r.w < 0.0f) clip_r.w = 0.0f;
     if (clip_r.h < 0.0f) clip_r.h = 0.0f;
     push_clip(clip_r);
-    for (int i = 0; i < count; ++i) {
+    int first_visible=std::max(0,int(slot.current/std::max(item_h,1.f)));
+    int last_visible=std::min(count,first_visible+visible_rows+1);
+    for (int i=first_visible;i<last_visible;++i) {
         Rect ir = {r.x + 4.0f, r.y + 4.0f - slot.current + i * item_h, r.w - 12.0f, item_h};
         if (ir.y + ir.h < r.y || ir.y > r.y + r.h) continue;
-        bool item_hov = rect_contains(ir, g_input.mouse_x, g_input.mouse_y) && enabled;
+        bool item_hov = hov && rect_contains(ir, g_input.mouse_x, g_input.mouse_y);
         if (item_hov && g_input.mouse_pressed) {
             set_widget_focus(id, false);
             if (selected && *selected != i) changed = true;
@@ -8016,7 +8165,9 @@ bool listbox(const char* label, const char* const* items, int count, int* select
                         item_hov ? with_alpha(button_hover, 0.30f) :
                                    with_alpha(panel, 0.0f);
         if (item_bg.a > 0.0f) fill_round_rect(ir, g_style.rounding * 0.6f, maybe_disabled(item_bg));
-        Rect item_text_r = {ir.x + 8.0f, ir.y, ir.w - 16.0f, ir.h};
+        if (item_sel && standard_controls())
+            fill_round_rect({ir.x+2,ir.y+7,3,ir.h-14},1.5f,maybe_disabled(focus));
+        Rect item_text_r = {ir.x + 10.0f, ir.y, ir.w - 18.0f, ir.h};
         draw_text_utf8(items[i] ? items[i] : "", item_text_r, maybe_disabled(item_sel ? text : text_dim));
     }
     if (count == 0) {
@@ -8107,8 +8258,9 @@ bool radio_group(const char* label, const char* const* items, int count, int* se
         int row_i = i / columns;
         int col_i = i % columns;
         Rect ir = {r.x + col_i * (cell_w + gap), r.y + row_i * (item_h + gap), cell_w, item_h};
-        bool raw_hov = rect_contains(ir, g_input.mouse_x, g_input.mouse_y);
+        bool raw_hov = !g_ctx.pointer_clipped && rect_contains(ir, g_input.mouse_x, g_input.mouse_y);
         bool hov = raw_hov && enabled;
+        if (hov) g_ctx.pointer=PointerShape::Hand;
         bool focused = is_widget_focused(ids[i]);
         bool sel = (*selected == i);
 
@@ -8174,9 +8326,10 @@ bool collapsing_header(const char* label, bool* open) {
     Rect r = next_rect(g_style.item_height);
     CollapseRectFx cfx = collapse_rect_fx(r);
     r = cfx.rect;
-    bool raw_hov = rect_contains(r, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(r, g_input.mouse_x, g_input.mouse_y);
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
+    if (hov) g_ctx.pointer=PointerShape::Hand;
     bool focused = is_widget_focused(id);
 
     if (hov && g_input.mouse_pressed) {
@@ -8191,7 +8344,7 @@ bool collapsing_header(const char* label, bool* open) {
 
     if (open) *open = state;
     else slot.open = state;
-    if (effects_enabled()) slot.progress = step_anim(slot.progress, state ? 1.0f : 0.0f, g_dt, 18.0f);
+    if (effects_enabled()) slot.progress = step_anim(slot.progress, state ? 1.0f : 0.0f, g_dt, 26.f);
     else slot.progress = state ? 1.0f : 0.0f;
     bool show_body = state || (effects_enabled() && slot.progress > 0.001f);
 
@@ -8211,7 +8364,13 @@ bool collapsing_header(const char* label, bool* open) {
     draw_widget_chrome(r, g_style.rounding, maybe_disabled(bg), maybe_disabled(border_col), motion.hover, motion.active, focused ? 1.0f : 0.0f);
 
     Rect arrow_r = {r.x + 10.0f, r.y + (r.h - 10.0f) * 0.5f, 10.0f, 10.0f};
-    fill_triangle(arrow_r,state?0:2,maybe_disabled(state?focus:text_dim));
+    if (standard_controls()) {
+        float x=arrow_r.x+5,y=arrow_r.y+5,t=ease_smooth(slot.progress);
+        float dx=2.5f*(1-t),dy=2.5f*t;
+        Color ink=maybe_disabled(lerp_color(text_dim,focus,t));
+        draw_line(x-dx+2*dy,y-dy-2*dx,x+dx,y+dy,2,ink);
+        draw_line(x+dx,y+dy,x-dx-2*dy,y-dy+2*dx,2,ink);
+    } else fill_triangle(arrow_r,state?0:2,maybe_disabled(state?focus:text_dim));
     Rect text_r = {r.x + 28.0f, r.y, r.w - 32.0f, r.h};
     if(standard_controls()) theme_canvas().text(vis,apply_draw_rect(text_r),maybe_disabled(text),ui_font(.95f,true));
     else draw_text_utf8(vis,text_r,maybe_disabled(text));
@@ -8249,7 +8408,7 @@ void scroll_area(const char* label, float height, std::function<void()> fn) {
     CollapseRectFx cfx = collapse_rect_fx(target_outer);
     Rect outer = cfx.rect;
     Rect r = labeled_body_rect(vis, outer);
-    bool raw_hov = rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
+    bool raw_hov = !g_ctx.pointer_clipped && rect_contains(outer, g_input.mouse_x, g_input.mouse_y);
     bool enabled = widget_interaction_enabled();
     bool hov = raw_hov && enabled;
 
@@ -8260,10 +8419,15 @@ void scroll_area(const char* label, float height, std::function<void()> fn) {
     if (inner.w < 0.0f) inner.w = 0.0f;
     if (inner.h < 0.0f) inner.h = 0.0f;
 
-    if (hov && g_input.wheel_y != 0.0f) {
-        slot.target -= g_input.wheel_y;
-        g_input.wheel_y = 0.0f;
+    float limit=std::max(0.f,slot.content-inner.h);
+    if (hov && g_input.wheel_y!=0) {
+        float next=clampf(slot.target-g_input.wheel_y,0.f,limit);
+        if (next!=slot.target) g_input.wheel_y=0;
+        slot.target=next;
     }
+    slot.target=clampf(slot.target,0.f,limit);
+    slot.current=effects_enabled()?step_anim(slot.current,slot.target,g_dt,26.f,.08f):slot.target;
+    float painted=slot.current;
 
     MotionSlot& motion = motion_slot_for(id);
     update_motion_slot(motion, hov, false, false);
@@ -8286,6 +8450,10 @@ void scroll_area(const char* label, float height, std::function<void()> fn) {
     float saved_cursor_y = g_ctx.cursor_y;
     RowContext saved_row = g_ctx.row_ctx;
 
+    bool clipped=g_ctx.pointer_clipped;
+    float* parent_target=g_ctx.panel_target;
+    g_ctx.pointer_clipped=clipped || !rect_contains(clip_r,g_input.mouse_x,g_input.mouse_y);
+    g_ctx.panel_target=&slot.target;
     g_ctx.content_region = inner;
     g_ctx.cursor_x = inner.x;
     g_ctx.cursor_y = inner.y - slot.current;
@@ -8293,6 +8461,8 @@ void scroll_area(const char* label, float height, std::function<void()> fn) {
     color_scope.suspend_for_children();
     fn();
     color_scope.resume_after_children();
+    g_ctx.panel_target=parent_target;
+    g_ctx.pointer_clipped=clipped;
     slot.content = g_ctx.cursor_y + slot.current - inner.y;
 
     g_ctx.content_region = saved_region;
@@ -8303,8 +8473,6 @@ void scroll_area(const char* label, float height, std::function<void()> fn) {
 
     float max_scroll = slot.content > inner.h ? (slot.content - inner.h) : 0.0f;
     slot.target = clampf(slot.target, 0.0f, max_scroll);
-    if (effects_enabled()) slot.current = step_anim(slot.current, slot.target, g_dt, 18.0f);
-    else slot.current = slot.target;
     slot.current = clampf(slot.current, 0.0f, max_scroll);
 
     if (slot.content > inner.h) {
@@ -8339,6 +8507,8 @@ void scroll_area(const char* label, float height, std::function<void()> fn) {
         fill_round_rect(thumb_r, sb_w * 0.5f, maybe_disabled(slot.dragging ? focus : text_dim));
     }
 
+    if (had_scroll_prev!=(slot.content>inner.h) || painted!=slot.current || slot.target!=slot.current)
+        g_redraw_requested=true;
     draw_widget_label(vis, outer, false);
     if (cfx.clip_active) pop_clip();
 
@@ -8701,6 +8871,7 @@ int result_list(const char* label,const std::vector<ResultRow>& rows,ResultListS
             Rect box={r.x,r.y+slot*(std::max(1.f,opt.row_height)+std::max(0.f,opt.gap)),r.w,std::max(1.f,opt.row_height)};
             bool active=slot<visible&&row.enabled&&interactive;
             bool hover=active&&rect_contains({box.x,box.y,box.w,box.h},g_input.mouse_x,g_input.mouse_y);
+            if(hover)g_ctx.pointer=PointerShape::Hand;
             if(hover&&opt.select_on_hover)state.selected=index;
             if(hover&&g_input.mouse_pressed){state.selected=index;g_ctx.active_id=id;}
             if(hover&&g_input.mouse_released&&g_ctx.active_id==id){state.selected=index;activated=index;g_ctx.active_id=0;}

@@ -28,14 +28,14 @@ button{color:#fff}button.accent{color:#012b44}.ft-title{font-weight:400;text-sha
 }
 
 int main(int argc,char** argv) {
-    ft::Config config;config.title="FT / Paper Ink Studio";
+    ft::Config config;config.title="FT / Deep Theme Studio";
     config.width=1360;config.height=1000;
     config.web_host="127.0.0.1";config.web_port=18764;
     if(!ft::create_window(config,argc,argv))return 1;
     ft::register_deep_theme("blueprint-demo",blueprint());
-    ft::set_deep_theme("paper-ink");
-    const char* themes[]={"Paper Ink","Magenta Ink","One Dark","Blueprint / custom","Signal Geometry"};
-    const char* ids[]={"paper-ink","paper-ink-magenta","standard","blueprint-demo","signal-geometry"};
+    ft::set_deep_theme("dither-press");
+    const char* themes[]={"Paper Ink","Magenta Ink","One Dark","Blueprint / custom","Signal Geometry","Dither Press"};
+    const char* ids[]={"paper-ink","paper-ink-magenta","standard","blueprint-demo","signal-geometry","dither-press"};
     constexpr int theme_count = sizeof(ids) / sizeof(ids[0]);
     const char* tabs[]={"WORKSPACE","CONTROLS","DATA / LOGS","THEME LAB"};
     char title[160]="Żółć / design workspace",notes[2048]="Paper Ink study\n\nA larger playground with native C++ controls, data tables,\neditable content, progress, modal dialogs and deep themes.\n\nSwitch appearance from the selector or the : command bar.";
@@ -52,12 +52,12 @@ int main(int argc,char** argv) {
     while(ft::pump()) {
         ft::begin();
         ft::row({2,1},[&]{
-            ft::text("PAPER INK / STUDIO");
+            ft::text("FT / DEEP THEMES");
             const auto& style=ft::get_style();
             for(int i=0;i<theme_count;++i)if(style.deep_theme_name==ids[i] || (i==2&&style.deep_theme_name.empty()))theme=i;
             if(ft::dropdown("Appearance",themes,theme_count,&theme)) {ft::set_deep_theme(ids[theme]);event(std::string("Theme: ")+ids[theme]);}
         });
-        ft::text("Click outside a text field, press : and type deep-theme paper-ink, paper-ink-magenta, signal-geometry, standard or blueprint-demo.");
+        ft::text("Click outside a text field, press : and type deep-theme paper-ink, paper-ink-magenta, signal-geometry, dither-press, standard or blueprint-demo.");
         ft::tabs(tabs,4,&tab);
         ft::spacing(10);
         if(tab==0) {
@@ -116,8 +116,9 @@ int main(int argc,char** argv) {
         } else {
             ft::text("DEEP THEME LAB");
             ft::text_wrapped("Paper Ink replaces native control painting and reuses the original CSS on web. Blueprint is a separately registered custom theme, using the same public painter API. Terminal keeps its regular renderer.");
-            ft::code_view("Commands",":deep-theme paper-ink\n:deep-theme paper-ink-magenta\n:deep-theme blueprint-demo\n:deep-theme signal-geometry\n:deep-theme standard\n\nTab completes a command, including registered future themes.",8);
-            ft::row(4,[&]{for(int i=0;i<4;++i)if(ft::button(themes[i]))ft::set_deep_theme(ids[i]);});
+            ft::code_view("Commands",":deep-theme paper-ink\n:deep-theme paper-ink-magenta\n:deep-theme blueprint-demo\n:deep-theme signal-geometry\n:deep-theme dither-press\n:deep-theme standard\n\nTab completes a command, including registered future themes.",8);
+            ft::row(3,[&]{for(int i=3;i<theme_count;++i)if(ft::button(themes[i]))ft::set_deep_theme(ids[i]);});
+            ft::row(3,[&]{for(int i=0;i<3;++i)if(ft::button(themes[i]))ft::set_deep_theme(ids[i]);});
             ft::text_wrapped("Try switching while notes, selections, sliders and table state are edited. Theme changes preserve the application's state.");
         }
         ft::modal("Preview",[&]{ft::text("WORKSPACE PREVIEW");ft::text(title);ft::text_wrapped(notes);if(ft::button("CLOSE"))ft::close_modal();});

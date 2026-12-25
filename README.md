@@ -1037,3 +1037,16 @@ build/ft_combined_smoke --self-test
 ## Deep themes
 
 `ft::set_deep_theme("paper-ink")` selects the native C++ Paper Ink appearance and its matching embedded web CSS. `paper-ink-magenta` enables the optional accent. Future themes can register custom native painters and web CSS. See [deep themes](docs/deep-themes.md) and [the interactive demo](examples/ft_paper_ink.cpp). Terminal keeps its regular renderer.
+
+### Dither Press
+
+Select `ft::set_deep_theme("dither-press")` before drawing, or enter
+`deep-theme dither-press` in the command bar. The native painter provides
+cut corners, printed focus rails and a graduated progress track. The web
+renderer supplies matching CSS. Install IBM Plex Mono and Archivo Black
+for the intended typography. Use `deep-theme standard` to return to the
+default controls.
+
+Try the [interactive ink demo](examples/ft_dither_press.cpp) or run the
+[Deep Theme Studio](examples/ft_paper_ink.cpp) with `--web`. Terminal
+mode uses the same palette with its regular character renderer.

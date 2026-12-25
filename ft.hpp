@@ -112,12 +112,12 @@ static constexpr int KeyNumpad0 = 96;
 
 struct Color { float r, g, b, a; };
 
-enum class DeepTheme { Standard, PaperInk, SignalGeometry };
+enum class DeepTheme { Standard, PaperInk, SignalGeometry, DitherPress };
 struct NativeThemePainter;
 namespace theme_detail {
 struct Commands {
     std::function<bool(const std::string&)> select;
-    std::vector<std::string> names={"paper-ink","paper-ink-magenta","signal-geometry","standard"};
+    std::vector<std::string> names={"paper-ink","paper-ink-magenta","signal-geometry","dither-press","standard"};
 };
 inline Commands& commands() { static Commands value; return value; }
 inline bool command_name(const char* raw,std::string& name) {
@@ -152,6 +152,28 @@ inline float luminance(C color) {
 template<class C>
 constexpr C signal_color(unsigned rgb) {
     return {((rgb >> 16) & 255) / 255.f, ((rgb >> 8) & 255) / 255.f, (rgb & 255) / 255.f, 1.f};
+}
+
+template<class S>
+void apply_press_palette(S& s) {
+    constexpr auto ink = signal_color<decltype(s.background)>;
+    s.background = s.input_bg = ink(0x031c10);
+    s.panel = s.button = ink(0x092c1a);
+    s.border = s.button_hover = ink(0x216c41);
+    s.text = ink(0xf4f1d9);
+    s.text_dim = ink(0xabcbab);
+    s.accent = s.input_focus = s.success = ink(0x86ee76);
+    s.button_active = s.text;
+    s.warning = ink(0xefc28b);
+    s.window_padding = 20;
+    s.item_spacing = 10;
+    s.item_height = 44;
+    s.rounding = 0;
+    s.border_width = 1;
+    s.font_size = 15;
+    s.font_family = "IBM Plex Mono";
+    s.deep_theme = DeepTheme::DitherPress;
+    s.deep_theme_name = "dither-press";
 }
 
 template<class S>
@@ -237,6 +259,7 @@ Style one_dark_style();
 Style ghostty_green_style();
 Style paper_ink_style(bool magenta = false);
 Style signal_geometry_style();
+Style dither_press_style();
 Style style_from_name(const char* name);
 const char* style_name(const Style& style);
 const char* current_style_name();
@@ -3274,6 +3297,63 @@ Style paper_ink_style(bool magenta) {
     return s;
 }
 
+Style dither_press_style() {
+    Style s;
+    theme_detail::apply_press_palette(s);
+    auto painter = std::make_shared<NativeThemePainter>();
+    const Color leaf=s.accent, paper=s.text, ink=s.background, rule=s.border;
+    painter->chrome = [leaf,rule,ink](Canvas& c,const ThemeChrome& item) {
+        const auto r=item.bounds;
+        if (r.w<28 || r.h<16) return false;
+        const float x=r.x,y=r.y,w=r.w,h=r.h,cut=std::min(9.f,std::floor(h*.3f));
+        const auto edge=item.enabled && (item.focus>.4f || item.hover>.4f) ? leaf : item.border;
+        // Leave the two opposite corner triangles transparent on any parent.
+        c.fill({x,y+cut,w,h-2*cut},item.fill);
+        for(int i=0;i<int(cut);++i) {
+            c.fill({x,y+i,w-cut+i,1},item.fill);
+            c.fill({x+cut-i,y+h-1-i,w-cut+i,1},item.fill);
+        }
+        c.line(x,y+.5f,x+w-cut,y+.5f,edge);
+        c.line(x+w-cut,y+.5f,x+w-.5f,y+cut,edge);
+        c.line(x+w-.5f,y+cut,x+w-.5f,y+h,edge);
+        c.line(x+w,y+h-.5f,x+cut,y+h-.5f,edge);
+        c.line(x+cut,y+h-.5f,x+.5f,y+h-cut,edge);
+        c.line(x+.5f,y+h-cut,x+.5f,y,edge);
+        if (!item.enabled) return true;
+        const bool bright=theme_detail::luminance(item.fill)>.32f;
+        const auto mark=bright ? ink : leaf;
+        if (item.pending || item.focus>.4f)
+            c.fill({x,y,3,h-cut},mark);
+        if (w>68 && h>=24) {
+            auto tint=bright ? ink : (item.hover>.3f ? leaf : rule);
+            tint.a=.72f;
+            // A stable rising screen occupies only the trailing gutter.
+            for(int j=0;j<3;++j) for(int i=0;i<4;++i)
+                c.fill({x+w-6-j*4-i,y+h-10+i,1,1},tint);
+        }
+        return true;
+    };
+    painter->button_text=[ink](Color fill,Color normal) {
+        return theme_detail::luminance(fill)>.32f ? ink : normal;
+    };
+    painter->progress=[ink,rule,paper](Canvas& c,Rect r,float p,Color fill) {
+        if(r.h<6 || r.w<8) return false;
+        c.fill(r,ink);
+        c.stroke(r,rule);
+        const float w=(r.w-4)*std::clamp(p,0.f,1.f);
+        if(w>0) {
+            c.fill({r.x+2,r.y+2,w,r.h-4},fill);
+            for(float i=4;i<w;i+=8)
+                c.fill({r.x+2+i,r.y+2,1,r.h-4},rule);
+            const float tip=std::min(w,2.f);
+            c.fill({r.x+2+w-tip,r.y+2,tip,r.h-4},paper);
+        }
+        return true;
+    };
+    s.native_painter=std::move(painter);
+    return s;
+}
+
 Style signal_geometry_style() {
     Style s;
     theme_detail::apply_signal_palette(s);
@@ -3315,6 +3395,7 @@ bool set_deep_theme(const char* name) {
     if (strcmp(name,"paper-ink")==0) set_style(paper_ink_style());
     else if (strcmp(name,"paper-ink-magenta")==0) set_style(paper_ink_style(true));
     else if (strcmp(name,"signal-geometry")==0) set_style(signal_geometry_style());
+    else if (strcmp(name,"dither-press")==0) set_style(dither_press_style());
     else if (strcmp(name,"standard")==0) set_style(one_dark_style());
     else return false;
     return true;
@@ -3353,6 +3434,7 @@ Style style_from_name(const char* name) {
     if (strcmp(name,"paper-ink")==0 || strcmp(name,"ink")==0) return paper_ink_style();
     if (strcmp(name,"paper-ink-magenta")==0) return paper_ink_style(true);
     if (strcmp(name,"signal-geometry")==0) return signal_geometry_style();
+    if (strcmp(name,"dither-press")==0) return dither_press_style();
     if (strcmp(name, "default-dark") == 0 || strcmp(name, "dark") == 0 || strcmp(name, "td") == 0) return default_dark_style();
     if (strcmp(name, "catppuccin-mocha") == 0 || strcmp(name, "catppuccin") == 0 || strcmp(name, "tc") == 0) return catppuccin_mocha_style();
     if (strcmp(name, "nord") == 0 || strcmp(name, "tn") == 0) return nord_style();
@@ -12282,6 +12364,7 @@ Style default_dark_style();
 Style one_dark_style();
 Style paper_ink_style(bool magenta = false);
 Style signal_geometry_style();
+Style dither_press_style();
 void         set_style(const Style& s);
 const Style& get_style();
 Color        color_from_hex(const char* hex);
@@ -12982,6 +13065,8 @@ static bool execute_command(std::string_view raw) {
         if(select)applied=select(deep_name);
         else if(deep_name=="paper-ink" || deep_name=="paper-ink-magenta") {
             set_style(paper_ink_style(deep_name=="paper-ink-magenta"));applied=true;
+        } else if(deep_name=="dither-press") {
+            set_style(dither_press_style()); applied=true;
         } else if(deep_name=="signal-geometry") {
             set_style(signal_geometry_style()); applied=true;
         } else if(deep_name=="standard"){set_style(one_dark_style());applied=true;}
@@ -14734,6 +14819,21 @@ input[type=range]::-moz-range-track,input[type=range]::-moz-range-thumb{box-shad
 )CSS";
     if (s.deep_theme == DeepTheme::PaperInk) append_paper_ink_css();
     if (s.deep_theme == DeepTheme::SignalGeometry) append_signal_geometry_css(c, s);
+    if (s.deep_theme == DeepTheme::DitherPress) c.out+=R"PRESS(
+:root{color-scheme:dark;--desk:#031c10;--paper:#092c1a;--paper2:#031c10;--ink:#f4f1d9;--muted:#abcbab;--faint:#abcbab;--border:#216c41;--button:#092c1a;--hover:#216c41;--active:#f4f1d9;--input:#031c10;--error:#ff8372}
+body,button,input,textarea,select{font:15px/1.45 "IBM Plex Mono",monospace}
+main,button,input,textarea,select,details,.ft-toast,.ft-log,.ft-modal>section,.ft-scroll{border-radius:0;box-shadow:none;border-width:1px;filter:none}
+main{border-left:4px solid var(--accent)}
+.ft-title{font-family:"Archivo Black",sans-serif;font-weight:900;letter-spacing:-.045em;border-bottom:1px solid var(--border);padding-bottom:.3em;text-shadow:none}
+.ft-title:before{content:"";display:inline-block;width:1em;height:.7em;margin:0 .55em 0 .16em;transform:skew(-22deg);background:repeating-linear-gradient(90deg,var(--accent) 0 23%,transparent 23% 34%)}
+button{min-height:44px;font-weight:bold;clip-path:polygon(0 0,calc(100% - 10px) 0,100% 10px,100% 100%,10px 100%,0 calc(100% - 10px));background-image:repeating-linear-gradient(135deg,#216c41 0 1px,transparent 1px 4px);background-size:16px 100%;background-position:right;background-repeat:no-repeat}
+button.accent,button.sel,.ft-tabs .sel,button.success{background-color:#86ee76;color:#031c10}
+button:not(:disabled):hover{background-color:#216c41;color:#f4f1d9;transform:none}
+button:not(:disabled):active{background:#f4f1d9;color:#031c10;transform:none}
+button:focus-visible,input:focus,select:focus,textarea:focus{box-shadow:inset 0 0 0 2px #86ee76,inset 5px 0 #031c10}
+.ft-progress-fill{background:repeating-linear-gradient(90deg,#86ee76 0 7px,#216c41 7px 8px);border-right:2px solid #f4f1d9}
+.ft-progress>span{background:#031c10;color:#f4f1d9}
+)PRESS";
     c.out += s.web_css;
     c.out += "</style>";
 }
@@ -15229,6 +15329,12 @@ Style paper_ink_style(bool magenta) {
     s.font_family="FantasqueSansM Nerd Font Propo";
     s.rounding=0;s.border_width=2;s.item_spacing=0;
     s.window_padding=14;s.item_height=44;s.font_size=16;
+    return s;
+}
+
+Style dither_press_style() {
+    Style s;
+    ftui::theme_detail::apply_press_palette(s);
     return s;
 }
 
@@ -16830,6 +16936,7 @@ inline Style one_dark_style() { return detail::from_gui_style(ftui::one_dark_sty
 inline Style ghostty_green_style() { return detail::from_gui_style(ftui::ghostty_green_style()); }
 inline Style paper_ink_style(bool magenta = false) { return detail::from_gui_style(ftui::paper_ink_style(magenta)); }
 inline Style signal_geometry_style() { return detail::from_gui_style(ftui::signal_geometry_style()); }
+inline Style dither_press_style() { return detail::from_gui_style(ftui::dither_press_style()); }
 inline Style style_from_name(const char* name) { return detail::from_gui_style(ftui::style_from_name(name)); }
 inline const char* style_name(const Style& style) {
     if (!style.deep_theme_name.empty()) return style.deep_theme_name.c_str();
@@ -16850,7 +16957,8 @@ inline void set_style(const Style& style) {
 
 // Select a complete painter and its metrics/palette. set_style() can restore any preset.
 inline void set_deep_theme(DeepTheme theme) {
-    if (theme == DeepTheme::SignalGeometry) set_style(signal_geometry_style());
+    if (theme == DeepTheme::DitherPress) set_style(dither_press_style());
+    else if (theme == DeepTheme::SignalGeometry) set_style(signal_geometry_style());
     else set_style(theme == DeepTheme::PaperInk ? paper_ink_style() : one_dark_style());
 }
 using NativeThemePainter = ftui::NativeThemePainter;
@@ -16864,7 +16972,7 @@ inline std::vector<std::pair<std::string,Style>>& deep_themes() {
 }
 // Register on the UI thread. Reject duplicate/reserved names without mutation.
 inline bool register_deep_theme(const std::string& name,Style style) {
-    if (name.empty() || name=="paper-ink" || name=="paper-ink-magenta" || name=="signal-geometry" || name=="standard") return false;
+    if (name.empty() || name=="paper-ink" || name=="paper-ink-magenta" || name=="dither-press" || name=="signal-geometry" || name=="standard") return false;
     auto& themes=detail::deep_themes();
     for (const auto& item:themes) if(item.first==name) return false;
     style.deep_theme_name=name;
@@ -16878,6 +16986,7 @@ inline bool set_deep_theme(const char* name) {
     if (std::strcmp(name,"paper-ink")==0) { set_style(paper_ink_style()); return true; }
     if (std::strcmp(name,"paper-ink-magenta")==0) { set_style(paper_ink_style(true)); return true; }
     if (std::strcmp(name,"signal-geometry")==0) { set_style(signal_geometry_style()); return true; }
+    if (std::strcmp(name,"dither-press")==0) { set_style(dither_press_style()); return true; }
     if (std::strcmp(name,"standard")==0) { set_style(one_dark_style()); return true; }
     for (const auto& item:detail::deep_themes()) if(item.first==name) {set_style(item.second);return true;}
     return false;

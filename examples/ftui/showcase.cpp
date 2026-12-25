@@ -69,10 +69,10 @@ int main(int argc, char** argv) {
     static const char* profile_items[] = { "Admin", "Observer", "Maintainer", "Support" };
     static const char* shell_items[] = { "Powershell", "Bash", "Cmd" };
     static const char* theme_names[] = {
-        "Default Dark", "Catppuccin Mocha", "Nord", "Gruvbox Dark", "One Dark", "Ghostty Green", "Signal Geometry"
+        "Default Dark", "Catppuccin Mocha", "Nord", "Gruvbox Dark", "One Dark", "Ghostty Green", "Signal Geometry", "Dither Press"
     };
     static const char* theme_keys[] = {
-        "default-dark", "catppuccin-mocha", "nord", "gruvbox-dark", "one-dark", "ghostty-green", "signal-geometry"
+        "default-dark", "catppuccin-mocha", "nord", "gruvbox-dark", "one-dark", "ghostty-green", "signal-geometry", "dither-press"
     };
     static const char* transparency_names[] = {
         "Opaque", "Plain transparency", "Bayer dither", "Windows blur"
@@ -88,6 +88,7 @@ int main(int argc, char** argv) {
         ft::one_dark_style,
         ft::ghostty_green_style,
         ft::signal_geometry_style,
+        ft::dither_press_style,
     };
 
     constexpr int theme_count = sizeof(theme_keys) / sizeof(theme_keys[0]);

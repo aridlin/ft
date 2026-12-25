@@ -5,6 +5,19 @@
 
 static void api_tests() {
     auto original=ft::one_dark_style();
+    assert(ft::set_deep_theme("dither-press"));
+    assert(ftui::get_style().native_painter && ftui::get_style().native_painter->progress);
+    assert(ftht::get_style().deep_theme==ft::DeepTheme::DitherPress);
+    assert(ftti::get_style().accent.g==238 && ftti::get_style().background.g==28);
+    assert(!ft::register_deep_theme("dither-press",original));
+    ft::set_deep_theme(ft::DeepTheme::DitherPress);
+    assert(std::string(ft::current_style_name())=="dither-press");
+    auto& press_web=ftht::internal::ctx();
+    press_web.out.clear();ftht::internal::append_css();
+    assert(press_web.out.find("#86ee76")!=std::string::npos);
+    ft::set_style(original);
+    press_web.out.clear();ftht::internal::append_css();
+    assert(press_web.out.find("#86ee76")==std::string::npos);
     auto ink=ft::paper_ink_style();
     assert(ink.deep_theme==ft::DeepTheme::PaperInk && ink.rounding==0 && ink.item_height==44);
     assert(std::string(ft::style_name(ink))=="paper-ink");
